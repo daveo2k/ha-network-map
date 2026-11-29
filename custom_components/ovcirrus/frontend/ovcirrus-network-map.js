@@ -265,13 +265,13 @@ function fmtDuration(s) {
 }
 // Everything the hover card, the details panel and the Connections tab show for one wireless client.
 // Directions are the client's: down = to the client (Cirrus txBytes / txRate), up = from it (rxBytes / rxRate).
-// Current throughput (downRate/upRate) is taken as kb/s: live values are small whole numbers (0, 15, 16).
+// Current traffic is rate_down/rate_up (bytes/s), worked out by the integration from the session byte counters.
 function wifiInfo(n) {
   const s = n?.stats;
   if (!s) return null;
   const q = wifiQuality(s.rssi);
   const rx = phyMbps(s.rxRate), tx = phyMbps(s.txRate), max = phyMbps(s.rxWifiRate);
-  const bps = (v) => (num(v) === null ? "–" : fmtRate((num(v) * 1000) / 8));
+  const bps = (v) => (num(v) === null ? "–" : fmtRate(num(v)));
   const gen = { be: "Wi-Fi 7", ax: "Wi-Fi 6", ac: "Wi-Fi 5", n: "Wi-Fi 4" }[(String(s.wifiMode || "").match(/802\.11(be|ax|ac|n)\b/) || [])[1]];
   const mode = gen || String(s.wifiMode || "").trim();
   const sub = [s.ap, mode, s.band && `${s.band}${s.channel ? ` ch ${s.channel}` : ""}`, s.ssid, num(s.vlanId) && `VLAN ${s.vlanId}`]
@@ -280,14 +280,14 @@ function wifiInfo(n) {
   const rows = [
     ["Signal", `${num(s.rssi) ?? "–"} dBm${num(s.signal) !== null ? ` · SNR ${s.signal} dB` : ""}`],
     ["Link speed", `↓ ${fmtMbps(tx)}  ↑ ${fmtMbps(rx)}${max ? ` (max ${fmtMbps(max)})` : ""}`],
-    ["Traffic now", `↓ ${bps(s.downRate)}  ↑ ${bps(s.upRate)}`],
+    ["Traffic now", `↓ ${bps(s.rate_down)}  ↑ ${bps(s.rate_up)}`],
     ["This session", `↓ ${fmtBytes(s.txBytes)}  ↑ ${fmtBytes(s.rxBytes)}`],
     ["Connected", `${fmtDuration(s.sessionDuration)}${num(s.rxError) ? ` · ${s.rxError} errors` : ""}`],
   ];
-  const per = (v) => (num(v) === null ? null : (num(v) * 1000) / 8);
+  const per = (v) => num(v);
   return {
     kind: "wireless", q, sub, rows, s, via: s.ap || "AP", viaSub: [s.band, s.ssid].filter(Boolean).join(" · "),
-    rssi: num(s.rssi), snr: num(s.signal), down: tx, up: rx, nowDown: per(s.downRate), nowUp: per(s.upRate),
+    rssi: num(s.rssi), snr: num(s.signal), down: tx, up: rx, nowDown: per(s.rate_down), nowUp: per(s.rate_up),
     totDown: num(s.txBytes), totUp: num(s.rxBytes), total: (num(s.txBytes) || 0) + (num(s.rxBytes) || 0),
     secs: num(s.sessionDuration), errors: num(s.rxError),
   };
@@ -2264,7 +2264,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     return `<div class="tabs" role="group" aria-label="View">${tab("map", "mdi:graph-outline", "Map")}${tab(
       "ip", "mdi:ip-network-outline", "Addresses",
       conflicts ? `<span class="count bad" title="${conflicts} address conflict${conflicts > 1 ? "s" : ""}">${conflicts}</span>` : ""
-    )}${tab("access", "mdi:shield-lock-outline", "Access")}${tab("conn", "mdi:access-point-network", "Connections")}${tab(
+    )}${tab("access", "mdi:shield-lock-outline", "Access")}${site.link_stats === false ? "" : tab("conn", "mdi:access-point-network", "Connections")}${tab(
       "alerts", "mdi:alert-outline", "Alerts",
       active.length ? `<span class="count${worst <= 1 ? " bad" : worst <= 3 ? " warnc" : ""}">${active.length}</span>` : ""
     )}</div>`;

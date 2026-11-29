@@ -28,6 +28,9 @@ from homeassistant.helpers.selector import (
 
 from .api import CirrusApiError, CirrusAuthError, CirrusClient
 from .const import (
+    CONF_LINK_STATS,
+    CONF_PORT_STATS_INTERVAL,
+    DEFAULT_PORT_STATS_INTERVAL,
     CONF_PANEL_ADMIN,
     CONF_PANEL_TITLE,
     CONF_SHOW_PANEL,
@@ -507,6 +510,11 @@ class CirrusOptionsFlow(OptionsFlow):
                 {
                     CONF_SCAN_INTERVAL: int(user_input[CONF_SCAN_INTERVAL]),
                     CONF_DISCOVERY_INTERVAL: int(user_input[CONF_DISCOVERY_INTERVAL]),
+                    CONF_LINK_STATS: bool(user_input.get(CONF_LINK_STATS, True)),
+                    # Never faster than the main poll: the port counters are read during it.
+                    CONF_PORT_STATS_INTERVAL: max(
+                        int(user_input[CONF_PORT_STATS_INTERVAL]), int(user_input[CONF_SCAN_INTERVAL])
+                    ),
                     **_panel_options(user_input),
                 }
             )
@@ -522,6 +530,11 @@ class CirrusOptionsFlow(OptionsFlow):
                         CONF_DISCOVERY_INTERVAL,
                         default=opts.get(CONF_DISCOVERY_INTERVAL, DEFAULT_DISCOVERY_INTERVAL),
                     ): NumberSelector(NumberSelectorConfig(min=1, max=168, step=1, unit_of_measurement="h")),
+                    vol.Required(CONF_LINK_STATS, default=opts.get(CONF_LINK_STATS, True)): bool,
+                    vol.Required(
+                        CONF_PORT_STATS_INTERVAL,
+                        default=opts.get(CONF_PORT_STATS_INTERVAL, DEFAULT_PORT_STATS_INTERVAL),
+                    ): NumberSelector(NumberSelectorConfig(min=30, max=1800, step=30, unit_of_measurement="s")),
                     **_panel_schema(opts),
                 }
             ),

@@ -86,7 +86,13 @@
           "discovery_interval_hours": "Re-scan services of manual devices every",
           "show_panel": "Show the network map in the sidebar",
           "panel_title": "Sidebar title",
-          "panel_admin_only": "Only show it to administrators"
+          "panel_admin_only": "Only show it to administrators",
+          "link_stats": "Link stats (hover card, Connection section, Connections tab)",
+          "port_stats_interval": "Read switch port counters every"
+        },
+        "data_description": {
+          "link_stats": "Signal, link speed and traffic for each link. Wireless stats come with the client poll; wired ones need one extra Cirrus call.",
+          "port_stats_interval": "Never faster than the Cirrus poll interval. Cirrus itself refreshes switch port counters every few minutes."
         }
       },
       "clients": {

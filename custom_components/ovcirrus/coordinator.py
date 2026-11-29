@@ -25,6 +25,9 @@ from .api import CirrusApiError, CirrusAuthError, CirrusClient, CirrusError, Cir
 from .assets import AssetCache
 from .history import RateHistory
 from .const import (
+    CONF_LINK_STATS,
+    CONF_PORT_STATS_INTERVAL,
+    DEFAULT_PORT_STATS_INTERVAL,
     CONF_DISCOVERY_INTERVAL,
     CONF_DNS_MODE,
     CONF_DNS_PREFER,
@@ -245,6 +248,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self.store = store
         self.org_id: str = entry.data[CONF_ORG_ID]
         self._topology_at = 0.0
+        self._port_stats_at = 0.0
         self._ssh_at = 0.0
         self._unifi_cfg_at = 0.0
         self._sessions_ok = False  # at least one successful read, so a failure can fall back to it
@@ -389,6 +393,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         data.clients = {
             norm_mac(c.get("clientMac")) or c.get("clientMac"): c for c in clients if not c.get("terminated")
         }
+        self._client_rates(data, prev, now)
 
         if now - self._topology_at > TOPOLOGY_INTERVAL or not prev.topology:
             await self._update_topology(data, prev)
@@ -398,8 +403,15 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             data.port_vlans, data.vlans = prev.port_vlans, prev.vlans
             data.ip_interfaces, data.unps = prev.ip_interfaces, {k: dict(v) for k, v in prev.unps.items()}
             data.iot = prev.iot
-        # Port counters every poll, so the link stats show current traffic.
-        await self._update_port_stats(data, prev, [s for s, d in data.devices.items() if d.get("deviceFamily") == "AOS"])
+        # Switch port counters for the link stats, at their own interval (never faster than this poll).
+        opts = self.config_entry.options
+        if not opts.get(CONF_LINK_STATS, True):
+            pass  # link stats off: no interface-list calls, nothing kept
+        elif now - self._port_stats_at >= float(opts.get(CONF_PORT_STATS_INTERVAL, DEFAULT_PORT_STATS_INTERVAL)) - 5:
+            await self._update_port_stats(data, prev, [s for s, d in data.devices.items() if d.get("deviceFamily") == "AOS"])
+            self._port_stats_at = now
+        else:
+            data.port_stats, data.port_stats_at = prev.port_stats, prev.port_stats_at
 
         for topo in data.topology.values():
             for node in topo.get("nodes") or []:
@@ -424,6 +436,30 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self._schedule_discovery(data)
         self._cache = data
         return data
+
+    @staticmethod
+    def _client_rates(data: CirrusData, prev: CirrusData, now: float) -> None:
+        """Current traffic of each wireless client (bytes/s, rate_down = to the client), from its session byte
+        counters. Cirrus's own downRate/upRate are nearly always 0, and it refreshes the byte counters only every
+        few minutes, so a rate is worked out when they move, over the time since they last moved."""
+        for mac, c in data.clients.items():
+            o = prev.clients.get(mac) or {}
+            if not o or c.get("sessionStartTime") != o.get("sessionStartTime"):
+                c["_bytes_at"] = now
+                continue
+            if c.get("txBytes") == o.get("txBytes") and c.get("rxBytes") == o.get("rxBytes"):
+                for k in ("rate_down", "rate_up", "_bytes_at"):
+                    if k in o:
+                        c[k] = o[k]
+                continue
+            dt = now - o.get("_bytes_at", now)
+            try:
+                down, up = float(c["txBytes"]) - float(o["txBytes"]), float(c["rxBytes"]) - float(o["rxBytes"])
+            except (KeyError, TypeError, ValueError):
+                down = up = -1
+            if dt > 5 and down >= 0 and up >= 0:
+                c["rate_down"], c["rate_up"] = round(down / dt), round(up / dt)
+            c["_bytes_at"] = now
 
     async def _update_port_stats(self, data: CirrusData, prev: CirrusData, switches: list[str]) -> None:
         """Switch port counters from Cirrus, with traffic (bytes/s) and new errors/discards.
@@ -839,10 +875,12 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                     dns_short=bool(opts.get(CONF_DNS_SHORT, True)),
                     images=images,
                     extras=extras,
+                    link_stats=bool(self.config_entry.options.get(CONF_LINK_STATS, True)),
                 )
                 self._apply_photos(maps[sid])
                 self._apply_access(maps[sid], data)
                 maps[sid]["ssh_errors"] = list(data.ssh_errors.values())
+                maps[sid]["link_stats"] = bool(self.config_entry.options.get(CONF_LINK_STATS, True))
                 maps[sid]["positions"] = dict(self.store.positions.get(sid, {}))
                 maps[sid]["switches"] = [
                     {"serial": s, "name": d.get("name") or s}

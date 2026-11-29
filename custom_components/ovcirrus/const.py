@@ -71,6 +71,11 @@ CONF_MANUAL_DEVICES = "manual_devices"
 CONF_DISCOVERY_INTERVAL = "discovery_interval_hours"
 DEFAULT_DISCOVERY_INTERVAL = 24
 
+# Link stats (hover card, Connection panel section, Connections tab)
+CONF_LINK_STATS = "link_stats"
+CONF_PORT_STATS_INTERVAL = "port_stats_interval"
+DEFAULT_PORT_STATS_INTERVAL = 60
+
 EVENT_NEW_CLIENT = "ovcirrus_new_client"
 EVENT_ALERT = "ovcirrus_alert"
 CACHE_DIR = "ovcirrus_cache"

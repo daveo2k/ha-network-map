@@ -18,6 +18,7 @@ from .mac_table import SwitchTables, norm_mac
 WIFI_STAT_KEYS = (
     "rssi", "signal", "rxRate", "txRate", "rxWifiRate", "downRate", "upRate", "perDownRate", "perUpRate",
     "rxBytes", "txBytes", "rxError", "sessionDuration", "wifiMode", "mode", "band", "channel", "ssid", "vlanId",
+    "rate_down", "rate_up",  # bytes/s worked out by the coordinator from the byte counters
 )
 
 INFRA_KINDS = {"gateway", "switch", "ap"}
@@ -396,6 +397,7 @@ def build_site_map(
     dns_short: bool = True,
     images: dict[str, str] | None = None,
     extras: MapExtras | None = None,
+    link_stats: bool = True,
 ) -> dict:
     """Return a card-ready tree for one site.
 
@@ -892,6 +894,8 @@ def build_site_map(
         for client in clients_by_ap.get(key, []):
             cmac = norm_mac(client.get("clientMac"))
             wnode = _wireless_node(client, ha_names, names, idents.get(cmac or ""))
+            if not link_stats:
+                wnode.pop("stats", None)
             wnode["services"] = extras.services.get(wnode.get("ip") or "")  # scan results (were never attached)
             by_ssid[client.get("ssid") or "Unknown SSID"].append(wnode)
         for ssid in sorted(by_ssid):
