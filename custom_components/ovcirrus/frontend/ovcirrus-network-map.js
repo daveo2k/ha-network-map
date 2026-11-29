@@ -1248,9 +1248,50 @@ class OvCirrusNetworkMap extends HTMLElement {
 
   // ---------- columns layout (left to right) ----------
   // Children shown for a node: none while it is collapsed, else every child of every group, in group order.
+  // The first two columns (Internet and the gateway) are always there, so they are never collapsed. While a
+  // VLAN is picked in the key, only devices and clients in that VLAN (and the devices leading to them) show.
   _colKids(n) {
-    if (!n.groups.some((g) => g.children.length) || this._isCollapsed(n)) return [];
-    return n.groups.flatMap((g) => g.children.map((c) => ({ c, g })));
+    if (!n.groups.some((g) => g.children.length) || (n._depth >= 2 && this._isCollapsed(n))) return [];
+    const kids = n.groups.flatMap((g) => g.children.map((c) => ({ c, g })));
+    return VLAN_SELECTED === null ? kids : kids.filter(({ c }) => this._inVlan(c, VLAN_SELECTED));
+  }
+
+  // In the VLAN: a client whose VLAN it is; a device whose link carries it, or with anything below it that is
+  // in it (looked through collapsed devices too, so the path to a member stays on the map).
+  _inVlan(n, id) {
+    const memo = (this._vlanMemo ||= new Map());
+    const key = `${n.id}|${id}`;
+    if (memo.has(key)) return memo.get(key);
+    let r;
+    if (CLIENT_KINDS.has(n.kind)) r = n.vlan != null && String(n.vlan) === String(id);
+    else
+      r = (n.link?.links || []).some((m) => carries(m, id)) ||
+        n.groups.some((g) => g.children.some((c) => this._inVlan(c, id)));
+    memo.set(key, r);
+    return r;
+  }
+
+  // The VLAN key: drawn under Internet (nothing else sits in the first column below it). Picking a VLAN shows
+  // only what is in it; picking it again, or "Show all", brings everything back.
+  _vlanKey(site, root) {
+    const vlans = Object.entries(site.vlans || {});
+    if (!vlans.length) return null;
+    const x = root._x, y = root._y + (root._ch || CHIP_H) + 36;
+    const w = Math.max(root._rw || root._cw, 200);
+    const rowH = Math.round(26 * Math.max(1, FS));
+    const rows = vlans
+      .map(([id, v]) => {
+        const on = String(VLAN_SELECTED) === id;
+        return `<button class="vchip vkrow${on ? " on" : ""}${v.up ? "" : " down"}" data-vlan="${esc(id)}" style="--c:${vlanColor(id)}" title="${
+          on ? "Show every VLAN again" : `Show only VLAN ${esc(id)}`
+        }${v.up ? "" : " (down)"}"><i></i><b>${esc(id)}</b><span>${esc(v.name)}</span></button>`;
+      })
+      .join("");
+    const clear = VLAN_SELECTED !== null ? `<button class="vchip vkrow clear" data-vlan="">Show all</button>` : "";
+    const legend = `<div class="vklegend"><span><i class="solid"></i>untagged</span><span><i class="dash"></i>tagged</span></div>`;
+    const html = `<div class="vkey" style="left:${x}px;top:${y}px;width:${w}px"><div class="vkhead">VLANs</div>${rows}${clear}${legend}</div>`;
+    const h = 34 + rowH * (vlans.length + (clear ? 1 : 0)) + 26 + 20;
+    return { html, bottom: y + h };
   }
 
   // Rows of link labels drawn above a device in the columns layout (one per physical link of a bundle).
@@ -1483,11 +1524,15 @@ class OvCirrusNetworkMap extends HTMLElement {
       this._wrapW = cfg.wrap === false ? Infinity : Math.max(700, availW / MIN_FIT - 40);
       const cols = this._layout === "columns";
       const out = { nodes: [], groups: [], edges: [], trunks: [], maxY: 0 };
+      let vkey = null;
       if (cols) {
         // Left-to-right columns; saved drag positions belong to the tree layout and are not used here.
+        this._vlanMemo = new Map(); // membership is worked out afresh from each update's data
         this._placeCols(root, out);
         this._finalize(out);
         W = out.maxX + 40;
+        vkey = this._vlanKey(site, root);
+        if (vkey) out.maxY = Math.max(out.maxY, vkey.bottom);
       } else {
         this._measure(root);
         if (!this._drag) this._offsets = { ...(site.positions || {}), ...(this._localOffsets || {}) };
@@ -1659,7 +1704,8 @@ class OvCirrusNetworkMap extends HTMLElement {
 
       const nodes = out.nodes
         .map((n) => {
-          const hasKids = n.groups.some((g) => g.children.length);
+          // Internet and the gateway are always shown expanded in the columns layout: no toggle on them.
+          const hasKids = n.groups.some((g) => g.children.length) && !(cols && n._depth < 2);
           const toggle = hasKids
             ? `<button class="toggle" data-toggle="${esc(n.id)}" title="${n._collapsed ? "Expand" : "Collapse"}">${n._collapsed ? "+" : "−"}</button>`
             : "";
@@ -1672,7 +1718,8 @@ class OvCirrusNetworkMap extends HTMLElement {
             (this._editLayout && DRAGGABLE.has(n.kind) ? " draggable" : "") +
             (this._drag?.id === n.id && this._drag.moved ? " dragging" : "") +
             (this._selected === n.id ? " selected" : "") +
-            (sv !== null && n.vlan ? (String(n.vlan) === String(sv) ? " vmatch" : " dim") : "") +
+            // Columns: the VLAN key already hides what is not in the VLAN, so nothing left is dimmed.
+            (sv !== null && n.vlan && !cols ? (String(n.vlan) === String(sv) ? " vmatch" : " dim") : "") +
             (this._unp != null && UNP_KINDS.has(n.kind) ? (n.unp === this._unp ? " vmatch" : " dim") : "");
           const big = BIG_KINDS.has(n.kind) ? " big" : "";
           const square = n.graphic?.type === "switch" ? " square" : ""; // rounded-square icon (switches)
@@ -1693,7 +1740,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       body = `<div class="sizer" style="width:${W * zoom}px;height:${H * zoom}px">
           <div class="canvas${this._editLayout && this._snap ? " grid" : ""}" style="width:${W}px;height:${H}px;transform:scale(${zoom});--fs:${textFs(this._tp).toFixed(4)};--grid:${this._grid}px">
             ${groups}<svg width="${W}" height="${H}">${edges}</svg>
-            ${labels.map((l) => `<div class="elabel${l.dim ? " dim" : ""}${l.open ? " open" : ""}" data-gid="${esc(l.gid || "")}" style="left:${l.x}px;top:${l.y}px">${l.html}</div>`).join("")}${nodes}
+            ${labels.map((l) => `<div class="elabel${l.dim ? " dim" : ""}${l.open ? " open" : ""}" data-gid="${esc(l.gid || "")}" style="left:${l.x}px;top:${l.y}px">${l.html}</div>`).join("")}${nodes}${vkey ? vkey.html : ""}
           </div></div>`;
     }
 
@@ -1885,7 +1932,8 @@ class OvCirrusNetworkMap extends HTMLElement {
             ${this._tab === "map" ? "" : "<!--"}<span class="grp" title="Zoom"><ha-icon icon="mdi:magnify"></ha-icon><button data-zoom="-" title="Zoom out" aria-label="Zoom out">−</button><button data-zoom="fit" title="Fit to width">fit</button><button data-zoom="+" title="Zoom in" aria-label="Zoom in">+</button></span>${this._tab === "map" ? "" : "-->"}
           </div>
         </div>${warn}${
-          this._tab === "map" && site && Object.keys(site.vlans || {}).length && cfg.show_vlans !== false
+          // The columns layout draws its VLAN key on the map itself, so the bar above it is left out.
+          this._tab === "map" && site && Object.keys(site.vlans || {}).length && cfg.show_vlans !== false && this._layout !== "columns"
             ? `<div class="vlans"><span class="vlabel">VLANs</span>${Object.entries(site.vlans)
                 .map(
                   ([id, v]) =>
@@ -3823,6 +3871,16 @@ const STYLE = `
   .vchip.down { opacity:.55; }
   .vchip.clear { padding:3px 10px; }
   .vchip.static { cursor:default; }
+  .vkey { position:absolute; box-sizing:border-box; display:flex; flex-direction:column; gap:4px; padding:10px; z-index:2;
+    border:1px solid var(--divider-color); border-radius:10px; background:var(--card-background-color, var(--ha-card-background)); font-size:calc(12px * var(--fs, 1)); }
+  .vkey .vkhead { font-weight:600; margin:0 0 4px 2px; }
+  .vkey .vkrow { justify-content:flex-start; width:100%; box-sizing:border-box; font-size:calc(11.5px * var(--fs, 1)); }
+  .vkey .vkrow b { min-width:2.6em; text-align:left; }
+  .vkey .vkrow span { max-width:none; flex:1; text-align:left; }
+  .vkey .vkrow.clear { justify-content:center; }
+  .vkey .vklegend { display:flex; gap:12px; margin:6px 0 0 2px; color:var(--secondary-text-color); font-size:calc(10.5px * var(--fs, 1)); }
+  .vkey .vklegend i { display:inline-block; width:18px; height:0; margin-right:5px; vertical-align:middle; border-top:2px solid var(--secondary-text-color); }
+  .vkey .vklegend i.dash { border-top-style:dashed; }
   .unps .muted { font-size:12px; color:var(--secondary-text-color); }
   .tabs { display:inline-flex; gap:2px; padding:2px; border:1px solid var(--divider-color); border-radius:8px; }
   .tab { display:inline-flex; align-items:center; gap:4px; font:inherit; font-size:12.5px; padding:3px 9px; border-radius:6px; border:0;
