@@ -24,7 +24,12 @@ from .access import add_seen_vlans, parse_alerts, parse_sessions, parse_unps
 from .api import CirrusApiError, CirrusAuthError, CirrusClient, CirrusError, CirrusForbiddenError
 from .assets import AssetCache
 from .history import RateHistory
+from .statsdb import LinkStatsDB
 from .const import (
+    STATS_DB_FILE,
+    CONF_STATS_HISTORY,
+    CONF_STATS_KEEP_DAYS,
+    DEFAULT_STATS_KEEP_DAYS,
     CONF_LINK_STATS,
     CONF_PORT_STATS_INTERVAL,
     DEFAULT_PORT_STATS_INTERVAL,
@@ -249,6 +254,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self.org_id: str = entry.data[CONF_ORG_ID]
         self._topology_at = 0.0
         self._port_stats_at = 0.0
+        self.stats_db: LinkStatsDB | None = None
+        self._stats_maintained = 0.0
         self._ssh_at = 0.0
         self._unifi_cfg_at = 0.0
         self._sessions_ok = False  # at least one successful read, so a failure can fall back to it
@@ -354,7 +361,57 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             view[ip] = {**result, "services": services}
         return view
 
+    # ---------------------------------------------------------------- link stats history
+    def _stats_on(self) -> bool:
+        opts = self.config_entry.options
+        return bool(opts.get(CONF_LINK_STATS, True)) and bool(opts.get(CONF_STATS_HISTORY, True))
+
+    async def _record_stats(self, data: CirrusData) -> None:
+        """Write the links whose counters Cirrus refreshed this poll to the history database (in an executor)."""
+        if not self._stats_on():
+            return
+        rows: list[dict] = []
+        for c in data.clients.values():
+            if c.pop("_fresh", False):
+                phy = lambda v: (float(v) / 1000 if v and float(v) >= 10000 else v)  # noqa: E731  (kb/s -> Mb/s)
+                rows.append({
+                    "key": c["stat_key"], "down": c.get("rate_down"), "up": c.get("rate_up"), "interval": c.get("_interval"),
+                    "rssi": c.get("rssi"), "snr": c.get("signal"), "phy_down": phy(c.get("txRate")), "phy_up": phy(c.get("rxRate")),
+                })
+        for ports in data.port_stats.values():
+            for st in ports.values():
+                if st.pop("_fresh", False):
+                    # down = out of the switch port, towards the device
+                    rows.append({"key": st["key"], "down": st.get("tx"), "up": st.get("rx"), "interval": st.get("interval")})
+        now = time.time()
+        try:
+            if self.stats_db is None:
+                self.stats_db = LinkStatsDB(self.hass.config.path(STATS_DB_FILE))
+                await self.hass.async_add_executor_job(self.stats_db.rebuild_hourly)
+            if rows:
+                await self.hass.async_add_executor_job(self.stats_db.record, rows, now)
+            if now - self._stats_maintained > 600:
+                keep = int(self.config_entry.options.get(CONF_STATS_KEEP_DAYS, DEFAULT_STATS_KEEP_DAYS))
+                await self.hass.async_add_executor_job(self.stats_db.maintain, keep, now)
+                self._stats_maintained = now
+        except Exception as err:  # noqa: BLE001  the history must never break the refresh
+            _LOGGER.warning("Link stats history write failed: %s", err)
+
+    async def async_link_history(self, key: str, rng: str) -> dict:
+        if not self.stats_db:
+            return {"range": rng, "points": [], "off": not self._stats_on()}
+        return await self.hass.async_add_executor_job(self.stats_db.series, key, rng)
+
+    async def async_link_usage(self) -> dict:
+        if not self.stats_db:
+            return {"usage": {}, "off": not self._stats_on()}
+        usage = await self.hass.async_add_executor_job(self.stats_db.usage)
+        size = await self.hass.async_add_executor_job(self.stats_db.size)
+        return {"usage": usage, **size}
+
     async def async_shutdown(self) -> None:
+        if self.stats_db:
+            await self.hass.async_add_executor_job(self.stats_db.close)
         if self._rates_unsub:
             self._rates_unsub()
             self._rates_unsub = None
@@ -435,6 +492,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self._alert_events(data)
         self._schedule_discovery(data)
         self._cache = data
+        await self._record_stats(data)
         return data
 
     @staticmethod
@@ -443,6 +501,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         counters. Cirrus's own downRate/upRate are nearly always 0, and it refreshes the byte counters only every
         few minutes, so a rate is worked out when they move, over the time since they last moved."""
         for mac, c in data.clients.items():
+            c["stat_key"] = f"wifi:{mac}"
             o = prev.clients.get(mac) or {}
             if not o or c.get("sessionStartTime") != o.get("sessionStartTime"):
                 c["_bytes_at"] = now
@@ -459,6 +518,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 down = up = -1
             if dt > 5 and down >= 0 and up >= 0:
                 c["rate_down"], c["rate_up"] = round(down / dt), round(up / dt)
+                c["_interval"], c["_fresh"] = dt, True
             c["_bytes_at"] = now
 
     async def _update_port_stats(self, data: CirrusData, prev: CirrusData, switches: list[str]) -> None:
@@ -485,6 +545,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             if serial not in known or not name:
                 continue
             cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", *counters)}
+            cur["key"] = f"port:{serial}:{name}"
             old = (prev.port_stats.get(serial) or {}).get(name) or {}
             moved = any(cur.get(k) != old.get(k) for k in counters)
             if not old or not moved:
@@ -512,6 +573,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                     errs = [delta(k) for k in counters[2:]]
                     cur["new_errors"] = int(sum(e for e in errs if e is not None)) if any(e is not None for e in errs) else None
                     cur["interval"] = round(dt)
+                    cur["_fresh"] = cur.get("rx") is not None or cur.get("tx") is not None
                 cur["_at"] = now
             cur["age"] = round(now - cur["_at"])
             data.port_stats.setdefault(serial, {})[name] = cur

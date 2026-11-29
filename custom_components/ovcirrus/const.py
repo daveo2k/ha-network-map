@@ -75,6 +75,10 @@ DEFAULT_DISCOVERY_INTERVAL = 24
 CONF_LINK_STATS = "link_stats"
 CONF_PORT_STATS_INTERVAL = "port_stats_interval"
 DEFAULT_PORT_STATS_INTERVAL = 60
+CONF_STATS_HISTORY = "stats_history"  # record link stats to the SQLite history for graphs and usage
+CONF_STATS_KEEP_DAYS = "stats_keep_days"
+DEFAULT_STATS_KEEP_DAYS = 30
+STATS_DB_FILE = "ovcirrus_stats.db"
 
 EVENT_NEW_CLIENT = "ovcirrus_new_client"
 EVENT_ALERT = "ovcirrus_alert"

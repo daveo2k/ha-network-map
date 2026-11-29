@@ -28,6 +28,9 @@ from homeassistant.helpers.selector import (
 
 from .api import CirrusApiError, CirrusAuthError, CirrusClient
 from .const import (
+    CONF_STATS_HISTORY,
+    CONF_STATS_KEEP_DAYS,
+    DEFAULT_STATS_KEEP_DAYS,
     CONF_LINK_STATS,
     CONF_PORT_STATS_INTERVAL,
     DEFAULT_PORT_STATS_INTERVAL,
@@ -511,6 +514,8 @@ class CirrusOptionsFlow(OptionsFlow):
                     CONF_SCAN_INTERVAL: int(user_input[CONF_SCAN_INTERVAL]),
                     CONF_DISCOVERY_INTERVAL: int(user_input[CONF_DISCOVERY_INTERVAL]),
                     CONF_LINK_STATS: bool(user_input.get(CONF_LINK_STATS, True)),
+                    CONF_STATS_HISTORY: bool(user_input.get(CONF_STATS_HISTORY, True)),
+                    CONF_STATS_KEEP_DAYS: int(user_input[CONF_STATS_KEEP_DAYS]),
                     # Never faster than the main poll: the port counters are read during it.
                     CONF_PORT_STATS_INTERVAL: max(
                         int(user_input[CONF_PORT_STATS_INTERVAL]), int(user_input[CONF_SCAN_INTERVAL])
@@ -535,6 +540,10 @@ class CirrusOptionsFlow(OptionsFlow):
                         CONF_PORT_STATS_INTERVAL,
                         default=opts.get(CONF_PORT_STATS_INTERVAL, DEFAULT_PORT_STATS_INTERVAL),
                     ): NumberSelector(NumberSelectorConfig(min=30, max=1800, step=30, unit_of_measurement="s")),
+                    vol.Required(CONF_STATS_HISTORY, default=opts.get(CONF_STATS_HISTORY, True)): bool,
+                    vol.Required(
+                        CONF_STATS_KEEP_DAYS, default=opts.get(CONF_STATS_KEEP_DAYS, DEFAULT_STATS_KEEP_DAYS)
+                    ): NumberSelector(NumberSelectorConfig(min=7, max=365, step=1, unit_of_measurement="days")),
                     **_panel_schema(opts),
                 }
             ),

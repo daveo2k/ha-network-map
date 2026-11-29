@@ -19,6 +19,7 @@ WIFI_STAT_KEYS = (
     "rssi", "signal", "rxRate", "txRate", "rxWifiRate", "downRate", "upRate", "perDownRate", "perUpRate",
     "rxBytes", "txBytes", "rxError", "sessionDuration", "wifiMode", "mode", "band", "channel", "ssid", "vlanId",
     "rate_down", "rate_up",  # bytes/s worked out by the coordinator from the byte counters
+    "stat_key",  # the client's key in the link stats history
 )
 
 INFRA_KINDS = {"gateway", "switch", "ap"}

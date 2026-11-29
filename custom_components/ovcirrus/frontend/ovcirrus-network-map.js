@@ -330,9 +330,10 @@ function histChart(h, metric) {
     signal: { src: h.signal, lines: [["RSSI", (p) => num(p.rssi), "dn"], ["Noise floor", (p) => num(p.noisefloor), "nf"]], fmt: (v) => `${Math.round(v)} dBm` },
     phy: { src: h.phy, lines: [["↓ to client", (p) => phyMbps(p.tx_rate), "dn"], ["↑ from client", (p) => phyMbps(p.rx_rate), "up"]], fmt: fmtMbps },
     traffic: { src: h.traffic, lines: [["↓ to client", (p) => num(p.tx), "dn"], ["↑ from client", (p) => num(p.rx), "up"]], fmt: fmtBytes },
+    rate: { src: h.rate, lines: [["↓ to device", (p) => num(p.d), "dn"], ["↑ from device", (p) => num(p.u), "up"]], fmt: fmtRate },
   }[metric];
   const pts = (defs.src || []).filter((p) => !isNaN(t(p))).sort((a, b) => t(a) - t(b));
-  if (pts.length < 2) return `<div class="muted hempty">Cirrus has no ${metric === "phy" ? "link speed" : metric} history for this client in that range.</div>`;
+  if (pts.length < 2) return `<div class="muted hempty">${esc(h.empty || `No ${metric === "phy" ? "link speed" : metric === "rate" ? "traffic" : metric} history for this link in that range yet.`)}</div>`;
   const W = 320, H = 120, L = 46, R = 6, T = 8, B = 18;
   const t0 = t(pts[0]), t1 = t(pts[pts.length - 1]);
   const vals = defs.lines.flatMap(([, f]) => pts.map(f)).filter((v) => v !== null);
@@ -363,6 +364,22 @@ function histChart(h, metric) {
   const key = defs.lines.map(([label, , cls]) => `<span><i class="key hl-${cls}"></i>${esc(label)}</span>`).join("");
   return `<svg class="hchart" viewBox="0 0 ${W} ${H}" role="img">${axis}${paths}</svg><div class="hkey">${key}</div>`;
 }
+// Recorded link history (ovcirrus/link_history points: [ts, down, up, rssi, snr, phy_down, phy_up]) in histChart's shape.
+function recToHist(r) {
+  const out = { signal: [], phy: [], rate: [] };
+  for (const [ts, d, u, rssi, snr, pd, pu] of r?.points || []) {
+    const time = new Date(ts * 1000).toISOString();
+    out.rate.push({ time, d, u });
+    if (rssi !== null) out.signal.push({ time, rssi, noisefloor: snr !== null ? rssi - snr : null });
+    if (pd !== null || pu !== null) out.phy.push({ time, tx_rate: pd, rx_rate: pu });
+  }
+  return out;
+}
+// Cirrus's own client history (5-minute points) in the same shape; traffic is bytes per point, made a rate.
+function cirrusToHist(h) {
+  return { signal: h.signal || [], phy: h.phy || [], rate: (h.traffic || []).map((p) => ({ time: p.time, d: num(p.tx) === null ? null : p.tx / 300, u: num(p.rx) === null ? null : p.rx / 300 })) };
+}
+const HIST_RANGES = [["1h", "1h", 1], ["24h", "24h", 24], ["7d", "7d", 168], ["30d", "30d", null]];
 const qBadge = (q) => (q ? `<span class="qbadge ${q.cls}">${esc(q.label)}</span>` : "");
 
 // how busy a link is: share of the link speed (Mbps) used in the busier direction
@@ -2339,6 +2356,46 @@ class OvCirrusNetworkMap extends HTMLElement {
     return idx && g.stats[idx] ? idx : null;
   }
 
+  // One cached websocket fetch per key; re-fetched after five minutes. Re-renders the card when it lands.
+  _wsCached(key, msg, ttl = 300e3) {
+    const c = (this._wsc ||= {})[key];
+    if ((!c || Date.now() - c.at > ttl) && !c?.busy) {
+      this._wsc[key] = { ...(c || {}), busy: true, at: Date.now() };
+      this._hass
+        .callWS(msg)
+        .then((r) => (this._wsc[key] = { at: Date.now(), r }))
+        .catch((e) => (this._wsc[key] = { at: Date.now(), r: { error: e?.message || String(e) } }))
+        .finally(() => this._render());
+    }
+    return c?.r;
+  }
+
+  // The history graph under a link's tiles: recorded by this integration (1h to 30d); a wireless client falls
+  // back to Cirrus's own history until enough has been recorded.
+  _linkGraph(statKey, site, wireless, mac) {
+    const rng = this._histRange || "24h";
+    const metric = wireless ? this._histMetric || "rate" : "rate";
+    if (!statKey || !site?.entry_id) return "";
+    const rec = this._wsCached(`lh|${statKey}|${rng}`, { type: "ovcirrus/link_history", entry_id: site.entry_id, key: statKey, range: rng });
+    let h = null, src = "";
+    if (rec && !rec.error && (rec.points || []).length >= 2) {
+      h = recToHist(rec);
+      src = `Recorded by Home Assistant every Cirrus refresh (~5 min)${rng === "7d" || rng === "30d" ? ", hourly averages" : ""}.`;
+    } else if (wireless && mac && rec) {
+      const hours = HIST_RANGES.find((r) => r[0] === rng)?.[2] || 168;
+      const c = this._wsCached(`ch|${mac}|${hours}`, { type: "ovcirrus/client_history", entry_id: site.entry_id, mac, hours });
+      if (c && !c.error) {
+        h = cirrusToHist(c);
+        src = `From Cirrus's own history${rng === "30d" ? " (it keeps up to 7 days)" : ""}, until Home Assistant has recorded enough.`;
+      } else if (c?.error) h = { empty: `Couldn't load the history: ${c.error}` };
+    } else if (rec?.error) h = { empty: `Couldn't load the history: ${rec.error}` };
+    else if (rec) h = { empty: rec.off ? "Link stats history is off (integration Configure → General)." : "No history recorded for this link yet: the first points appear after Cirrus refreshes its counters (about every 5 minutes)." };
+    const chip = (attr, v, cur, label) => `<button class="vchip clear${String(v) === String(cur) ? " on" : ""}" style="--c:var(--primary-color)" ${attr}="${v}">${label}</button>`;
+    const metrics = wireless ? `${chip("data-hmetric", "rate", metric, "Traffic")}${chip("data-hmetric", "signal", metric, "Signal")}${chip("data-hmetric", "phy", metric, "Link speed")}` : `<span class="muted">Traffic</span>`;
+    return `<div class="hchips">${metrics}<span class="gap"></span>${HIST_RANGES.map(([v, label]) => chip("data-hrange", v, rng, label)).join("")}</div>
+      ${h ? histChart(h, metric) : `<div class="muted hempty">Loading history…</div>`}${src ? `<div class="muted hempty">${esc(src)}</div>` : ""}`;
+  }
+
   _connBlock(n, site) {
     if (n?.graphic?.type === "switch" && n.graphic.stats) {
       const sel = this._swPort?.id === n.id ? this._swPort.n : this._defaultPort(n);
@@ -2364,22 +2421,7 @@ class OvCirrusNetworkMap extends HTMLElement {
           t("Errors", esc(String(w.errors)), `<small>${esc(w.discards)} discards${w.newErrors ? ` · ${esc(w.newErrors)} new` : ""}</small>`),
           t("Port", esc(st.port || "–"), `<small>${esc([st.switch, num(st.ifMtu) && `MTU ${st.ifMtu}`].filter(Boolean).join(" · "))}</small>`),
         ].join("")}</div>
-        <div class="muted hempty">Traffic now is the average over the switch's last counter refresh in Cirrus${st.interval ? ` (${esc(Math.round(st.interval / 60))} min)` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div></div>`;
-    }
-    const metric = this._histMetric || "signal";
-    const hours = this._histHours || 1;
-    const key = `${n.mac}|${hours}`;
-    const h = (this._hist ||= {})[key];
-    if (!h && n.mac && site?.entry_id && !(this._histBusy ||= new Set()).has(key)) {
-      this._histBusy.add(key);
-      this._hass
-        .callWS({ type: "ovcirrus/client_history", entry_id: site.entry_id, mac: n.mac, hours })
-        .then((r) => (this._hist[key] = r))
-        .catch((e) => (this._hist[key] = { error: e?.message || String(e) }))
-        .finally(() => {
-          this._histBusy.delete(key);
-          if (this._selected === n.id) this._render();
-        });
+        <div class="muted hempty">Traffic now is the average over the switch's last counter refresh in Cirrus${st.interval ? ` (${esc(Math.round(st.interval / 60))} min)` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div>${this._linkGraph(st.key, site, false)}</div>`;
     }
     const s = w.s;
     const tile = (label, value, extra = "") => `<div class="ctile"><span>${esc(label)}</span><b>${value}</b>${extra}</div>`;
@@ -2391,17 +2433,9 @@ class OvCirrusNetworkMap extends HTMLElement {
       tile("Connected", esc(fmtDuration(s.sessionDuration)), num(s.rxError) ? `<small>${esc(s.rxError)} errors</small>` : ""),
       tile("Radio", esc([s.band, s.channel && `ch ${s.channel}`].filter(Boolean).join(" ") || "–"), s.wifiMode ? `<small>${esc(s.wifiMode)}</small>` : ""),
     ].join("");
-    const chip = (attr, v, cur, label) => `<button class="vchip clear${String(v) === String(cur) ? " on" : ""}" style="--c:var(--primary-color)" ${attr}="${v}">${label}</button>`;
-    const graph = !h
-      ? `<div class="muted hempty">Loading history from Cirrus…</div>`
-      : h.error
-        ? `<div class="muted hempty">Couldn't load the history: ${esc(h.error)}</div>`
-        : histChart(h, metric);
     return `<div class="conn"><div class="psec">Connection${w.sub ? `<span class="muted"> · ${esc(w.sub)}</span>` : ""}</div>
       <div class="ctiles">${tiles}</div>
-      <div class="hchips">${chip("data-hmetric", "signal", metric, "Signal")}${chip("data-hmetric", "phy", metric, "Link speed")}${chip("data-hmetric", "traffic", metric, "Traffic")}
-        <span class="gap"></span>${chip("data-hhours", 1, hours, "1h")}${chip("data-hhours", 24, hours, "1d")}${chip("data-hhours", 168, hours, "1w")}</div>
-      ${graph}</div>`;
+      ${this._linkGraph(s.stat_key, site, true, n.mac)}</div>`;
   }
 
   // ---------- the Connections tab: every client's link in one sortable table ----------
@@ -2419,6 +2453,11 @@ class OvCirrusNetworkMap extends HTMLElement {
   _connView(site) {
     const all = this._connRows(site);
     if (!all.length) return `<div class="empty">No links with stats from Cirrus yet.</div>`;
+    const usage = (site?.entry_id && this._wsCached(`lu|${site.entry_id}`, { type: "ovcirrus/link_usage", entry_id: site.entry_id })) || {};
+    const used = (r, p) => {
+      const u = usage.usage?.[r.w.kind === "wireless" ? r.w.s?.stat_key : r.w.s?.key]?.[p];
+      return u ? { d: u[0], u: u[1], t: u[0] + u[1] } : null;
+    };
     const f = this._conFilter || "all";
     const poor = (r) => r.w.q && r.w.q.cls !== "good";
     const shown = all.filter((r) => f === "all" || (f === "poor" ? poor(r) : r.w.kind === f));
@@ -2431,7 +2470,9 @@ class OvCirrusNetworkMap extends HTMLElement {
       signal: (r) => r.w.rssi ?? (r.w.kind === "wired" ? 1 : -999),
       speed: (r) => r.w.down ?? -1,
       now: (r) => r.w.nowDown ?? -1,
-      total: (r) => r.w.total,
+      u24: (r) => used(r, "24h")?.t ?? -1,
+      u7: (r) => used(r, "7d")?.t ?? -1,
+      u30: (r) => used(r, "30d")?.t ?? -1,
       time: (r) => r.w.secs ?? -1,
     }[key] || ((r) => 0);
     shown.sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * dir);
@@ -2450,16 +2491,16 @@ class OvCirrusNetworkMap extends HTMLElement {
         <td class="num">${sig}</td>
         <td class="num">${speed}</td>
         <td class="num">↓ ${esc(rate(w.nowDown))}<div class="muted">↑ ${esc(rate(w.nowUp))}</div></td>
-        <td class="num">${w.totDown === null ? "–" : `↓ ${esc(fmtBytes(w.totDown))}<div class="muted">↑ ${esc(fmtBytes(w.totUp))}</div>`}</td>
+        ${["24h", "7d", "30d"].map((p) => { const u = used({ w }, p); return `<td class="num">${u ? `${esc(fmtBytes(u.t))}<div class="muted">↓ ${esc(fmtBytes(u.d))} ↑ ${esc(fmtBytes(u.u))}</div>` : "–"}</td>`; }).join("")}
         <td class="num">${w.secs === null ? "–" : esc(fmtDuration(w.secs))}</td></tr>`;
     };
     const fchip = (v, label, count) => `<button class="vchip clear${f === v ? " on" : ""}" style="--c:var(--primary-color)" data-cfilter="${v}">${label} <span class="muted">${count}</span></button>`;
     const count = (k) => all.filter((r) => r.w.kind === k).length;
     return `<div class="connview"><div class="connbar">${fchip("all", "All", all.length)}${fchip("wireless", "Wireless", count("wireless"))}${fchip("wired", "Wired", count("wired"))}${fchip("poor", "Poor", all.filter(poor).length)}
         <input class="connsearch" type="search" placeholder="Search name, address, AP, switch, port" value="${esc(this._conQ || "")}"></div>
-      <table class="iptable conntable"><thead><tr>${th("name", "Device")}${th("via", "Via")}${th("quality", "Quality")}${th("signal", "Signal", " num")}${th("speed", "Link speed", " num")}${th("now", "Now", " num")}${th("total", "Total", " num")}${th("time", "Connected", " num")}</tr></thead>
+      <table class="iptable conntable"><thead><tr>${th("name", "Device")}${th("via", "Via")}${th("quality", "Quality")}${th("signal", "Signal", " num")}${th("speed", "Link speed", " num")}${th("now", "Now", " num")}${th("u24", "Used 24h", " num")}${th("u7", "7d", " num")}${th("u30", "30d", " num")}${th("time", "Connected", " num")}</tr></thead>
       <tbody>${shown.map(row).join("")}</tbody></table>
-      <div class="muted connnote">Totals are for the current wireless session; switches give none (their counters wrap). Click a row to show the device on the map.</div></div>`;
+      <div class="muted connnote">Usage is recorded by Home Assistant from each Cirrus counter refresh${usage.since ? `, since ${esc(new Date(usage.since * 1000).toLocaleDateString())}` : ""}${usage.off ? " (link stats history is off in the integration options)" : ""}. Click a row to show the device on the map.</div></div>`;
   }
 
   _setTab(tab) {
@@ -4036,8 +4077,8 @@ class OvCirrusNetworkMap extends HTMLElement {
     root.querySelectorAll("[data-hmetric]").forEach((b) =>
       b.addEventListener("click", () => { this._histMetric = b.dataset.hmetric; this._render(); })
     );
-    root.querySelectorAll("[data-hhours]").forEach((b) =>
-      b.addEventListener("click", () => { this._histHours = Number(b.dataset.hhours); this._render(); })
+    root.querySelectorAll("[data-hrange]").forEach((b) =>
+      b.addEventListener("click", () => { this._histRange = b.dataset.hrange; this._render(); })
     );
     root.querySelectorAll("[data-cfilter]").forEach((b) =>
       b.addEventListener("click", () => { this._conFilter = b.dataset.cfilter; this._render(); })

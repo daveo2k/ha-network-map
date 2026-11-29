@@ -88,11 +88,15 @@
           "panel_title": "Sidebar title",
           "panel_admin_only": "Only show it to administrators",
           "link_stats": "Link stats (hover card, Connection section, Connections tab)",
-          "port_stats_interval": "Read switch port counters every"
+          "port_stats_interval": "Read switch port counters every",
+          "stats_history": "Record link stats history (graphs and usage)",
+          "stats_keep_days": "Keep link stats history for"
         },
         "data_description": {
           "link_stats": "Signal, link speed and traffic for each link. Wireless stats come with the client poll; wired ones need one extra Cirrus call.",
-          "port_stats_interval": "Never faster than the Cirrus poll interval. Cirrus itself refreshes switch port counters every few minutes."
+          "port_stats_interval": "Never faster than the Cirrus poll interval. Cirrus itself refreshes switch port counters every few minutes.",
+          "stats_history": "Saved to /config/ovcirrus_stats.db each time Cirrus refreshes its counters (about every 5 minutes). Needs Link stats on.",
+          "stats_keep_days": "5-minute detail is kept for 7 days, hourly averages for this long."
         }
       },
       "clients": {
