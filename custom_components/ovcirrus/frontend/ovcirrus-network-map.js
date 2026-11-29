@@ -10,6 +10,8 @@
  *          height: "fill" makes the map fill its container (used by the sidebar panel),
  *          device_size (size of gateways/switches/APs/wired devices, default 1),
  *          client_size (size of wireless and wired clients, default 1); viewers can change both.
+ *          layout ("tree" default, or "columns": left to right with one coloured line per VLAN on each link;
+ *                  viewers can switch in the View menu).
  *          1x is 3.75 times the original ring size; the old device_scale / client_scale still work.
  */
 const CARD_VERSION = "0.3.21"; // kept in step with manifest.json by scripts/release.sh
@@ -271,6 +273,11 @@ function wanText(link) {
 let RATES = {}; // range -> ovcirrus/rates result
 let LINK_GRAPHS = false; // small traffic trend on the map's link labels
 const LINK_GRAPHS_KEY = "ovcirrus-link-graphs";
+// Map layout: "tree" (top-down, the original) or "columns" (left to right: Internet, gateway, switches, APs,
+// clients, each column stacked top to bottom). Remembered per browser; the card's `layout` option is the default.
+const LAYOUT_KEY = "ovcirrus-layout";
+const COL_GAP = 150; // space between columns: room for the curves and their VLAN lines
+const VLAN_LINE_GAP = 4; // spacing between the parallel per-VLAN lines of one link
 const SPARK_W = 44, SPARK_H = 12;
 // Chart ranges: key, button label, seconds, x-axis tick step. Which buttons show is set in the View menu;
 // ranges longer than the history the integration keeps are left out.
@@ -619,6 +626,13 @@ class OvCirrusNetworkMap extends HTMLElement {
       lg = null;
     }
     this._linkGraphs = lg === null ? !!this._config.link_graphs : lg === "1";
+    let lm = null;
+    try {
+      lm = localStorage.getItem(LAYOUT_KEY);
+    } catch (e) {
+      lm = null;
+    }
+    this._layout = lm === "columns" || lm === "tree" ? lm : this._config.layout === "columns" ? "columns" : "tree";
     let ru = null, rr = null, r1 = null;
     try {
       ru = localStorage.getItem(RATE_UNIT_KEY);
@@ -1232,6 +1246,137 @@ class OvCirrusNetworkMap extends HTMLElement {
     });
   }
 
+  // ---------- columns layout (left to right) ----------
+  // Children shown for a node: none while it is collapsed, else every child of every group, in group order.
+  _colKids(n) {
+    if (!n.groups.some((g) => g.children.length) || this._isCollapsed(n)) return [];
+    return n.groups.flatMap((g) => g.children.map((c) => ({ c, g })));
+  }
+
+  // Rows of link labels drawn above a device in the columns layout (one per physical link of a bundle).
+  _colLabelRows(n) {
+    const link = n.link || {};
+    const members = link.links || [];
+    if (members.length > 1) return members.length;
+    return link.label || members.length ? 1 : 0;
+  }
+
+  // Each device sits in the column for its depth (Internet, gateway, switches, APs, clients...). A device's
+  // children stack top to bottom starting level with it; the next device in its column starts below the last
+  // of them, so expanding an AP pushes the devices under it down (like AP4 under AP3's clients).
+  _placeCols(root, out) {
+    const colW = [];
+    const visit = (n, d) => {
+      n._groups = n.groups.filter((g) => g.children.length);
+      n._collapsed = n._groups.length > 0 && this._isCollapsed(n);
+      n._depth = d;
+      n._box = null;
+      n._lane = null;
+      colW[d] = Math.max(colW[d] || 0, n._cw);
+      for (const { c } of this._colKids(n)) visit(c, d + 1);
+    };
+    visit(root, 0);
+    const colX = [];
+    colW.forEach((w, d) => (colX[d] = d ? colX[d - 1] + colW[d - 1] + COL_GAP : 20));
+    // top: where this device's link labels start (its box sits below them). floor: the highest point its first
+    // child's labels may use, so a first child's box lines up level with its parent's box (the labels go above,
+    // into space nothing else uses) without reaching up into what was placed before.
+    const place = (n, top, floor) => {
+      n._x = colX[n._depth];
+      n._y = top + this._colLabelRows(n) * LABEL_ROW;
+      if (CLIENT_KINDS.has(n.kind)) n._rw = colW[n._depth]; // clients in a column share one width
+      out.nodes.push(n);
+      let bottom = n._y + (n._ch || CHIP_H);
+      const kids = this._colKids(n);
+      let y = null;
+      kids.forEach(({ c, g }, i) => {
+        const first = y === null;
+        if (first) y = Math.max(floor, n._y - this._colLabelRows(c) * LABEL_ROW);
+        const b = place(c, y, first ? floor : y);
+        const link = c.link || {};
+        out.edges.push({
+          slot: i,
+          slots: kids.length,
+          from: n,
+          to: c,
+          gid: g.id,
+          cid: c.id,
+          label: link.label || "",
+          status: link.status || "up",
+          dashed: !!link.inferred,
+          links: link.links || [],
+          rate: link.rate || null,
+          latency: link.latency ?? null,
+        });
+        y = b + (g.leaf ? ROW_GAP : 2 * ROW_GAP);
+        bottom = Math.max(bottom, b);
+      });
+      return bottom;
+    };
+    // Leave room above the top row for two rows of link labels, so the first row of boxes lines up.
+    place(root, 20 + 2 * LABEL_ROW, 20);
+  }
+
+  // The VLANs a columns-layout link carries, each drawn as its own line: untagged first (solid), then tagged
+  // (dashed). A client's link has no port data, so it carries the client's own VLAN.
+  _colVlans(e) {
+    const seen = new Map();
+    for (const m of e.links || []) {
+      for (const v of m.untagged || []) if (!seen.has(String(v))) seen.set(String(v), { id: v, tagged: false, m });
+      for (const v of m.tagged || []) if (!seen.has(String(v))) seen.set(String(v), { id: v, tagged: true, m });
+    }
+    if (!seen.size && e.to.vlan != null && e.to.vlan !== "") seen.set(String(e.to.vlan), { id: e.to.vlan, tagged: false, m: null });
+    return [...seen.values()];
+  }
+
+  // A columns-layout link: a left-to-right S-curve from the parent's right side to the child's left side, split
+  // into one coloured line per VLAN. The lines stay parallel through the bend: each is shifted across the
+  // ribbon at both ends and along it in the middle, on the side matching the direction of travel.
+  _colEdge(e, labels, sv, lineCls) {
+    const f = e.from, t = e.to;
+    // A device's links leave from evenly spaced points down its right side (in child order), so the ribbons to
+    // its children start apart instead of piling up in one point.
+    const fh = f._ch || CHIP_H;
+    const x1 = f._x + (f._rw || f._cw), y1 = f._y + (e.slots > 1 ? (fh * (e.slot + 1)) / (e.slots + 1) : fh / 2);
+    const x2 = t._x, y2 = t._y + (t._ch || CHIP_H) / 2;
+    const mx = (x1 + x2) / 2;
+    const dir = Math.sign(y2 - y1) || 0;
+    const r = (v) => Math.round(v * 10) / 10;
+    const members = e.links?.length ? e.links : [];
+    // Labels sit above the child, one row per physical link, as in the tree layout.
+    const rows = members.length > 1 ? members : [members[0] || null];
+    if (e.label || members.length) {
+      rows.forEach((m, i) => {
+        const key = `${e.cid}:${i}`;
+        const y = t._y - LABEL_ROW * (rows.length - i) - 2;
+        const html = members.length > 1
+          ? `<b>${esc(m.label)}</b>${m.speed ? ` ${esc(m.speed)}` : ""} ${vlanChips(m, 4, key)}${peerHtml(m.peer)}`
+          : `${esc(e.label)} ${m ? vlanChips(m, 3, key) : ""}${m?.peer ? peerHtml(m.peer) : ""}${
+              e.rate
+                ? ` <span class="rate ${linkLoad(e.rate.rx, e.rate.tx, e.rate.speed)}" title="WAN port ${esc(e.label)}: download ${esc(fmtRate(e.rate.rx))}, upload ${esc(fmtRate(e.rate.tx))}${e.latency !== null ? `, latency ${Math.round(e.latency)} ms` : ""}">${esc(wanText(e))}</span>${
+                    LINK_GRAPHS && e.rate.port ? `<span class="lspark" data-port="${esc(e.rate.port)}">${sparkSvg(ratePoints("30m", e.rate.port))}</span>` : ""
+                  }`
+                : ""
+            }`;
+        labels.push({ gid: e.gid, x: t._x + 4, y, html, open: VLAN_EXPANDED.has(key), dim: sv !== null && !(m && carries(m, sv)) });
+      });
+    }
+    const vlans = this._colVlans(e);
+    const curve = (k) =>
+      `M${r(x1)},${r(y1 + k)} C${r(mx - dir * k)},${r(y1 + k)} ${r(mx - dir * k)},${r(y2 + k)} ${r(x2)},${r(y2 + k)}`;
+    if (!vlans.length) return `<path class="${lineCls(e.status, members[0])}" d="${curve(0)}"/>`;
+    const n = vlans.length;
+    return vlans
+      .map((v, i) => {
+        const k = (i - (n - 1) / 2) * VLAN_LINE_GAP;
+        const on = sv !== null && String(v.id) === String(sv);
+        const cls = ["edge", "member", e.status === "down" || v.m?.status === "down" ? "down" : "", v.tagged || e.dashed ? "dashed" : "", on ? "hl" : "", sv !== null && !on ? "dim" : ""].join(" ");
+        const name = VLAN_NAMES[v.id] ? ` ${VLAN_NAMES[v.id]}` : "";
+        return `<path class="${cls}" style="--c:${vlanColor(v.id)}" d="${curve(k)}"><title>VLAN ${esc(v.id)}${esc(name)} (${v.tagged ? "tagged" : "untagged"})</title></path>`;
+      })
+      .join("");
+  }
+
   // After placement: shift everything into view and resolve edge end points.
   _finalize(out) {
     const xs = [...out.nodes.map((n) => n._x), ...out.groups.map((g) => g._bx)];
@@ -1336,12 +1481,20 @@ class OvCirrusNetworkMap extends HTMLElement {
       // In fit mode wide rows wrap so the map fits at MIN_FIT or larger; a chosen zoom wraps to the same width
       // so the layout does not jump when zooming.
       this._wrapW = cfg.wrap === false ? Infinity : Math.max(700, availW / MIN_FIT - 40);
-      this._measure(root);
+      const cols = this._layout === "columns";
       const out = { nodes: [], groups: [], edges: [], trunks: [], maxY: 0 };
-      if (!this._drag) this._offsets = { ...(site.positions || {}), ...(this._localOffsets || {}) };
-      this._place(root, root._w / 2 + 20, 20, out);
-      this._finalize(out);
-      W = Math.max(root._w + 40, out.maxX + 40);
+      if (cols) {
+        // Left-to-right columns; saved drag positions belong to the tree layout and are not used here.
+        this._placeCols(root, out);
+        this._finalize(out);
+        W = out.maxX + 40;
+      } else {
+        this._measure(root);
+        if (!this._drag) this._offsets = { ...(site.positions || {}), ...(this._localOffsets || {}) };
+        this._place(root, root._w / 2 + 20, 20, out);
+        this._finalize(out);
+        W = Math.max(root._w + 40, out.maxX + 40);
+      }
       H = out.maxY + 30;
 
       const labels = [];
@@ -1359,6 +1512,7 @@ class OvCirrusNetworkMap extends HTMLElement {
             const dim = sv !== null && !hl;
             return [`edge`, st === "down" ? "down" : "", e.dashed ? "dashed" : "", hl ? "hl" : "", dim ? "dim" : ""].join(" ");
           };
+          if (cols) return this._colEdge(e, labels, sv, lineCls);
           if (members && members.length > 1) {
             // Split a bundle of parallel links into separate lines, each with its own label.
             // Each line ends at the centre of its port label (the label is opaque and drawn above the
@@ -1721,7 +1875,9 @@ class OvCirrusNetworkMap extends HTMLElement {
               ? `<div class="layout">${
                   this._editLayout
                     ? `<span class="hint">Drag devices to arrange the map${this._snap ? " (hold Alt to place freely)" : ""}</span><button data-layout="add" title="Add a server or other wired device to the map">+ Add device</button><button data-layout="snap" class="${this._snap ? "on" : ""}" aria-pressed="${this._snap}" title="Snap devices to a ${this._grid}px grid">Snap to grid</button><button data-layout="reset" title="Put every device back where it was drawn automatically">Reset layout</button><button data-layout="done" class="on">Done</button>`
-                    : `${this._isAdmin ? `<button data-layout="add" title="Add a server or other wired device to the map">+ Add device</button>` : ""}<button data-layout="edit" title="Drag devices to rearrange the map">Edit layout</button>`
+                    : `${this._isAdmin ? `<button data-layout="add" title="Add a server or other wired device to the map">+ Add device</button>` : ""}${
+                        this._layout === "columns" ? "" : `<button data-layout="edit" title="Drag devices to rearrange the map">Edit layout</button>`
+                      }`
                 }</div>`
               : ""
           }<div class="zoom">
@@ -2770,6 +2926,12 @@ class OvCirrusNetworkMap extends HTMLElement {
       ${row("Text", "font", `${this._tp || TEXT_DEFAULT}pt`, "size of device names; other map labels follow")}
       ${row("Clients", "csize", relSize(this._cs, CS_DEFAULT), "wireless and wired clients")}
       ${row("Devices", "dsize", relSize(this._ds, DS_DEFAULT), "switches, APs, gateway, client counts")}
+      <div class="vrow"><span class="vlab">Layout<small>${
+        this._layout === "columns" ? "left to right, one coloured line per VLAN on each link" : "top down; devices can be dragged"
+      }</small></span>
+        <span class="vchips">${[["tree", "Tree"], ["columns", "Columns"]]
+          .map(([k, l]) => `<button class="rchip${this._layout === k ? " on" : ""}" data-layoutmode="${k}" aria-pressed="${this._layout === k}">${l}</button>`)
+          .join("")}</span></div>
       ${this._hasUnifi() ? `<div class="vsec">Bandwidth graphs</div>
       <div class="vrow vstack"><span class="vlab">Range buttons<small>which time ranges the gateway chart offers${
         rangesAvailable().length < RANGE_DEFS.length ? "; longer ones need a longer history in the integration options" : ""
@@ -3336,6 +3498,15 @@ class OvCirrusNetworkMap extends HTMLElement {
         if (on && this._rateRanges.length === 1) return; // keep at least one
         this._rateRanges = on ? this._rateRanges.filter((x) => x !== k) : [...this._rateRanges, k];
         keep(RANGES_KEY, JSON.stringify(this._rateRanges));
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-layoutmode]").forEach((b) =>
+      b.addEventListener("click", () => {
+        this._layout = b.dataset.layoutmode === "columns" ? "columns" : "tree";
+        if (this._layout === "columns") this._editLayout = false; // nothing to drag in the columns layout
+        this._zoom = null; // fit the new shape
+        keep(LAYOUT_KEY, this._layout);
         this._render();
       })
     );
