@@ -1332,7 +1332,8 @@ class OvCirrusNetworkMap extends HTMLElement {
       let y = null;
       kids.forEach(({ c, g }, i) => {
         const first = y === null;
-        if (first) y = Math.max(floor, n._y - this._colLabelRows(c) * LABEL_ROW);
+        // A first child sits level with its parent: centres on one line, its labels in the space above.
+        if (first) y = Math.max(floor, n._y + ((n._ch || CHIP_H) - (c._ch || CHIP_H)) / 2 - this._colLabelRows(c) * LABEL_ROW);
         const b = place(c, y, first ? floor : y);
         const link = c.link || {};
         out.edges.push({
@@ -1355,7 +1356,10 @@ class OvCirrusNetworkMap extends HTMLElement {
       return bottom;
     };
     // Leave room above the top row for two rows of link labels, so the first row of boxes lines up.
-    place(root, 20 + 2 * LABEL_ROW, 20);
+    // The top row (root and each first child) shares one centre line, set low enough for its tallest label stack.
+    let mid = 0;
+    for (let n = root; n; n = this._colKids(n)[0]?.c) mid = Math.max(mid, this._colLabelRows(n) * LABEL_ROW + (n._ch || CHIP_H) / 2);
+    place(root, 20 + mid - (root._ch || CHIP_H) / 2, 20);
   }
 
   // The VLANs a columns-layout link carries, each drawn as its own line: untagged first (solid), then tagged
