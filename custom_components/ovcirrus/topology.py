@@ -424,7 +424,7 @@ def build_site_map(
         st = table.get(port) or (table.get(f"0/{lag}") if lag is not None else None)
         if not st:
             return None
-        return {"switch": (nodes.get(sw_key) or {}).get("name"), "port": port, **st}
+        return {"switch": (nodes.get(sw_key) or {}).get("name"), "port": port, **{k: v for k, v in st.items() if not k.startswith("_")}}
 
     # LLDP neighbour info keyed by chassis MAC (or raw chassis id when it is a name).
     lldp_info: dict[str, dict] = {}

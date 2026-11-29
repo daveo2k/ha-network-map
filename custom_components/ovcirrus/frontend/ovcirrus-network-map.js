@@ -265,13 +265,13 @@ function fmtDuration(s) {
 }
 // Everything the hover card, the details panel and the Connections tab show for one wireless client.
 // Directions are the client's: down = to the client (Cirrus txBytes / txRate), up = from it (rxBytes / rxRate).
-// Current throughput (downRate/upRate) is taken as bits/s.
+// Current throughput (downRate/upRate) is taken as kb/s: live values are small whole numbers (0, 15, 16).
 function wifiInfo(n) {
   const s = n?.stats;
   if (!s) return null;
   const q = wifiQuality(s.rssi);
   const rx = phyMbps(s.rxRate), tx = phyMbps(s.txRate), max = phyMbps(s.rxWifiRate);
-  const bps = (v) => (num(v) === null ? "–" : fmtRate(num(v) / 8));
+  const bps = (v) => (num(v) === null ? "–" : fmtRate((num(v) * 1000) / 8));
   const gen = { be: "Wi-Fi 7", ax: "Wi-Fi 6", ac: "Wi-Fi 5", n: "Wi-Fi 4" }[(String(s.wifiMode || "").match(/802\.11(be|ax|ac|n)\b/) || [])[1]];
   const mode = gen || String(s.wifiMode || "").trim();
   const sub = [s.ap, mode, s.band && `${s.band}${s.channel ? ` ch ${s.channel}` : ""}`, s.ssid, num(s.vlanId) && `VLAN ${s.vlanId}`]
@@ -284,7 +284,7 @@ function wifiInfo(n) {
     ["This session", `↓ ${fmtBytes(s.txBytes)}  ↑ ${fmtBytes(s.rxBytes)}`],
     ["Connected", `${fmtDuration(s.sessionDuration)}${num(s.rxError) ? ` · ${s.rxError} errors` : ""}`],
   ];
-  const per = (v) => (num(v) === null ? null : num(v) / 8);
+  const per = (v) => (num(v) === null ? null : (num(v) * 1000) / 8);
   return {
     kind: "wireless", q, sub, rows, s, via: s.ap || "AP", viaSub: [s.band, s.ssid].filter(Boolean).join(" · "),
     rssi: num(s.rssi), snr: num(s.signal), down: tx, up: rx, nowDown: per(s.downRate), nowUp: per(s.upRate),
@@ -310,13 +310,14 @@ function wiredInfo(n) {
   const rows = [
     ["Link speed", mbps ? fmtMbps(mbps) : "–"],
     ["Traffic now", `↓ ${rate(st.tx)}  ↑ ${rate(st.rx)}`],
-    ["Since counters reset", `↓ ${fmtBytes(st.ifOutOctets)}  ↑ ${fmtBytes(st.ifInOctets)}`],
+    ["Counters updated", num(st.age) === null ? "–" : `${fmtDuration(st.age)} ago`],
     ["Errors", `${totalErr} errors · ${totalDisc} discards${errs ? ` (${errs} new)` : ""}`],
   ];
   return {
     kind: "wired", q, sub, rows, s: st, via: st.switch || "Switch", viaSub: st.port ? `port ${st.port}` : "",
     rssi: null, snr: null, down: mbps, up: mbps, nowDown: num(st.tx), nowUp: num(st.rx),
-    totDown: num(st.ifOutOctets), totUp: num(st.ifInOctets), total: (num(st.ifOutOctets) || 0) + (num(st.ifInOctets) || 0),
+    // The switch's octet counters are 32-bit and wrap at 4.3 GB, so they give no meaningful total.
+    totDown: null, totUp: null, total: -1,
     secs: null, errors: totalErr, discards: totalDisc, newErrors: errs,
   };
 }
@@ -2339,11 +2340,11 @@ class OvCirrusNetworkMap extends HTMLElement {
           t("Quality", qBadge(w.q)),
           t("Link speed", esc(fmtMbps(w.down))),
           t("Traffic now", `↓ ${esc(w.nowDown === null ? "–" : fmtRate(w.nowDown))}`, `<small>↑ ${esc(w.nowUp === null ? "–" : fmtRate(w.nowUp))}</small>`),
-          t("Since counters reset", esc(fmtBytes(w.total)), `<small>↓ ${esc(fmtBytes(w.totDown))} ↑ ${esc(fmtBytes(w.totUp))}</small>`),
+          t("Counters updated", num(st.age) === null ? "–" : `${esc(fmtDuration(st.age))} ago`, st.interval ? `<small>every ~${esc(Math.round(st.interval / 60))} min</small>` : ""),
           t("Errors", esc(String(w.errors)), `<small>${esc(w.discards)} discards${w.newErrors ? ` · ${esc(w.newErrors)} new` : ""}</small>`),
           t("Port", esc(st.port || "–"), `<small>${esc([st.switch, num(st.ifMtu) && `MTU ${st.ifMtu}`].filter(Boolean).join(" · "))}</small>`),
         ].join("")}</div>
-        <div class="muted hempty">Traffic is worked out from the switch's counters between polls${st.interval ? ` (every ${esc(st.interval)} s)` : ""}. ↓ is out of the switch port.</div></div>`;
+        <div class="muted hempty">Traffic now is the average over the switch's last counter refresh in Cirrus${st.interval ? ` (${esc(Math.round(st.interval / 60))} min)` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div></div>`;
     }
     const metric = this._histMetric || "signal";
     const hours = this._histHours || 1;
@@ -2429,7 +2430,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         <td class="num">${sig}</td>
         <td class="num">${speed}</td>
         <td class="num">↓ ${esc(rate(w.nowDown))}<div class="muted">↑ ${esc(rate(w.nowUp))}</div></td>
-        <td class="num">↓ ${esc(fmtBytes(w.totDown))}<div class="muted">↑ ${esc(fmtBytes(w.totUp))}</div></td>
+        <td class="num">${w.totDown === null ? "–" : `↓ ${esc(fmtBytes(w.totDown))}<div class="muted">↑ ${esc(fmtBytes(w.totUp))}</div>`}</td>
         <td class="num">${w.secs === null ? "–" : esc(fmtDuration(w.secs))}</td></tr>`;
     };
     const fchip = (v, label, count) => `<button class="vchip clear${f === v ? " on" : ""}" style="--c:var(--primary-color)" data-cfilter="${v}">${label} <span class="muted">${count}</span></button>`;
@@ -2438,7 +2439,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         <input class="connsearch" type="search" placeholder="Search name, address, AP, switch, port" value="${esc(this._conQ || "")}"></div>
       <table class="iptable conntable"><thead><tr>${th("name", "Device")}${th("via", "Via")}${th("quality", "Quality")}${th("signal", "Signal", " num")}${th("speed", "Link speed", " num")}${th("now", "Now", " num")}${th("total", "Total", " num")}${th("time", "Connected", " num")}</tr></thead>
       <tbody>${shown.map(row).join("")}</tbody></table>
-      <div class="muted connnote">Wireless totals are this session; wired totals are since the switch's counters last reset. Click a row to show the device on the map.</div></div>`;
+      <div class="muted connnote">Totals are for the current wireless session; switches give none (their counters wrap). Click a row to show the device on the map.</div></div>`;
   }
 
   _setTab(tab) {

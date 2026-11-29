@@ -426,8 +426,12 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         return data
 
     async def _update_port_stats(self, data: CirrusData, prev: CirrusData, switches: list[str]) -> None:
-        """Switch port counters from Cirrus, with traffic (bytes/s) and new errors/discards since the last poll.
-        Counters are taken as cumulative; a counter that went backwards (switch reboot) gives no rate."""
+        """Switch port counters from Cirrus, with traffic (bytes/s) and new errors/discards.
+
+        Cirrus refreshes these counters every few minutes, not every poll, so a rate is only worked out when a
+        port's counters move: over the time since they last moved. Between refreshes the last rate is kept
+        (with "age", seconds since the counters last moved). The octet counters are 32-bit and wrap, which is
+        allowed for once per interval; a larger drop (switch reboot) gives no rate."""
         if not switches:
             return
         try:
@@ -437,32 +441,43 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             data.port_stats, data.port_stats_at = prev.port_stats, prev.port_stats_at
             return
         now = time.monotonic()
-        dt = now - prev.port_stats_at if prev.port_stats_at else 0
         known = set(switches)
+        counters = ("ifInOctets", "ifOutOctets", "ifInErrors", "ifOutErrors", "ifInDiscards", "ifOutDiscards")
         for r in rows:
             serial = r.get("vcSerialNumber") or r.get("serialNumber") or (switches[0] if len(switches) == 1 else None)
             name = r.get("ifName")
             if serial not in known or not name:
                 continue
-            cur = {k: r.get(k) for k in (
-                "ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", "ifInOctets", "ifOutOctets",
-                "ifInErrors", "ifOutErrors", "ifInDiscards", "ifOutDiscards")}
+            cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", *counters)}
             old = (prev.port_stats.get(serial) or {}).get(name) or {}
+            moved = any(cur.get(k) != old.get(k) for k in counters)
+            if not old or not moved:
+                # Nothing new from Cirrus: keep what we worked out last time.
+                for k in ("rx", "tx", "new_errors", "interval"):
+                    if k in old:
+                        cur[k] = old[k]
+                cur["_at"] = old.get("_at", now)
+            else:
+                dt = now - old.get("_at", prev.port_stats_at or now)
 
-            def delta(k: str) -> float | None:
-                try:
-                    d = float(cur[k]) - float(old[k])
-                except (KeyError, TypeError, ValueError):
-                    return None
-                return d if d >= 0 else None
+                def delta(k: str, wrap: bool = False) -> float | None:
+                    try:
+                        d = float(cur[k]) - float(old[k])
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                    if d < 0 and wrap and float(old[k]) > 2**31:
+                        d += 2**32
+                    return d if d >= 0 else None
 
-            if dt > 5:
-                for k, out in (("ifInOctets", "rx"), ("ifOutOctets", "tx")):
-                    d = delta(k)
-                    cur[out] = round(d / dt) if d is not None else None
-                errs = [delta(k) for k in ("ifInErrors", "ifOutErrors", "ifInDiscards", "ifOutDiscards")]
-                cur["new_errors"] = int(sum(e for e in errs if e is not None)) if any(e is not None for e in errs) else None
-                cur["interval"] = round(dt)
+                if dt > 5:
+                    for k, out in (("ifInOctets", "rx"), ("ifOutOctets", "tx")):
+                        d = delta(k, wrap=True)
+                        cur[out] = round(d / dt) if d is not None else None
+                    errs = [delta(k) for k in counters[2:]]
+                    cur["new_errors"] = int(sum(e for e in errs if e is not None)) if any(e is not None for e in errs) else None
+                    cur["interval"] = round(dt)
+                cur["_at"] = now
+            cur["age"] = round(now - cur["_at"])
             data.port_stats.setdefault(serial, {})[name] = cur
         data.port_stats_at = now
 
