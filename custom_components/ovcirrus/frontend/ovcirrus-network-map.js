@@ -2003,9 +2003,17 @@ class OvCirrusNetworkMap extends HTMLElement {
     }
     if (scroll && vp) [vp.scrollLeft, vp.scrollTop] = scroll;
     // Columns: after opening a device, bring the new right-hand column into view (the left columns scroll off).
-    if (vp && this._scrollRight) {
-      this._scrollRight = false;
-      vp.scrollLeft = vp.scrollWidth;
+    // Done once the frame is drawn (another redraw may land first), and by asking the browser to show the first
+    // client, so whichever box does the sideways scrolling (the map, or the dashboard around it) moves.
+    if (this._scrollRight) {
+      const id = this._scrollRight;
+      this._scrollRight = null;
+      requestAnimationFrame(() => {
+        const opened = this._index?.get(id);
+        const first = opened?.groups?.find((g) => g.children.length)?.children[0];
+        const el = first && this.shadowRoot.querySelector(`.node[data-id="${CSS.escape(first.id)}"]`);
+        el?.scrollIntoView({ inline: "end", block: "nearest", behavior: "smooth" });
+      });
     }
     // Keep the VLAN key inside the visible part of the map: it sits under Internet until that scrolls off, then
     // rides along the left edge.
@@ -3130,7 +3138,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         const node = this._index.get(b.dataset.toggle);
         const opening = this._isCollapsed(node);
         this._collapsed.set(node.id, !opening);
-        if (opening && this._layout === "columns") this._scrollRight = true;
+        if (opening && this._layout === "columns") this._scrollRight = node.id;
         this._render();
       })
     );
