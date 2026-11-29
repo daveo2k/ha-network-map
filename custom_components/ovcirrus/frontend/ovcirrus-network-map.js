@@ -856,7 +856,10 @@ class OvCirrusNetworkMap extends HTMLElement {
     if (!this._ro && window.ResizeObserver) {
       this._ro = new ResizeObserver(() => {
         const w = Math.round(this.getBoundingClientRect().width);
-        if (w && w !== this._lastW) {
+        // Ignore changes about the size of a scrollbar: fitting the map can make the page grow a scrollbar, which
+        // narrows the card, which refits the map smaller, which removes the scrollbar... a redraw loop that
+        // flickers the map and swallows clicks. A real resize still gets through once it passes this.
+        if (w && (this._lastW == null || Math.abs(w - this._lastW) > 24)) {
           this._lastW = w;
           if (this._sites && (this._zoom == null || this._needsMeasure)) {
             this._needsMeasure = false;
@@ -1739,7 +1742,8 @@ class OvCirrusNetworkMap extends HTMLElement {
         .join("");
 
       const vpWidth = prevVp?.clientWidth || this.getBoundingClientRect().width || 800;
-      const zoom = this._drag ? this._drag.zoom : this._zoom ?? Math.min(1, Math.max(0.35, (vpWidth - 4) / W));
+      // Fit leaves room for a scrollbar, so the one a tall map brings does not push it into side-scrolling.
+      const zoom = this._drag ? this._drag.zoom : this._zoom ?? Math.min(1, Math.max(0.35, (vpWidth - 24) / W));
       this._fitZoom = zoom;
       this._lastZoom = zoom;
       body = `<div class="sizer" style="width:${W * zoom}px;height:${H * zoom}px">
