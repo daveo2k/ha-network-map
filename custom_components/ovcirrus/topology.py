@@ -12,6 +12,14 @@ from typing import Any
 
 from .mac_table import SwitchTables, norm_mac
 
+# Link-quality and traffic fields of a Cirrus wireless session, passed to the card as each client's "stats"
+# (rssi dBm; signal = SNR dB; rx/txRate = PHY rates; down/upRate = current throughput; rx/txBytes = totals,
+# rx = from the client, tx = to it; rxError = errored frames from the client).
+WIFI_STAT_KEYS = (
+    "rssi", "signal", "rxRate", "txRate", "rxWifiRate", "downRate", "upRate", "perDownRate", "perUpRate",
+    "rxBytes", "txBytes", "rxError", "sessionDuration", "wifiMode", "mode", "band", "channel", "ssid", "vlanId",
+)
+
 INFRA_KINDS = {"gateway", "switch", "ap"}
 # Ports with more unexplained MACs than this are drawn as an unmanaged device.
 UNMANAGED_PORT_THRESHOLD = 3
@@ -363,6 +371,10 @@ def _wireless_node(client: dict, ha_names: dict[str, str], names: Names | None =
         "where": f"{client.get('ssid')} via {client.get('apLocation') or client.get('apName')}",
         "vlan": client.get("vlanId") or None,
         "band": client.get("band") or None,
+        "stats": {
+            **{k: client.get(k) for k in WIFI_STAT_KEYS if client.get(k) is not None},
+            "ap": client.get("apLocation") or client.get("apName"),
+        },
         "editable": True,
         "details": [[k, str(v)] for k, v in details if v not in (None, "", " / ", "None")],
         "groups": [],
