@@ -25,7 +25,11 @@ from .api import CirrusApiError, CirrusAuthError, CirrusClient, CirrusError, Cir
 from .assets import AssetCache
 from .history import RateHistory
 from .statsdb import LinkStatsDB
+from .insights import DEFAULT_RULES, DEFAULT_SUSTAINED_MBPS, DISMISS_SECONDS, InsightEngine
 from .const import (
+    EVENT_INSIGHT,
+    CONF_INSIGHT_RULES,
+    CONF_INSIGHT_SUSTAINED,
     STATS_DB_FILE,
     CONF_STATS_HISTORY,
     CONF_STATS_KEEP_DAYS,
@@ -256,6 +260,9 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self._port_stats_at = 0.0
         self.stats_db: LinkStatsDB | None = None
         self._stats_maintained = 0.0
+        self.insight_engine = InsightEngine()
+        self.insights: list[dict] = []
+        self._insights_at = 0.0
         self._ssh_at = 0.0
         self._unifi_cfg_at = 0.0
         self._sessions_ok = False  # at least one successful read, so a failure can fall back to it
@@ -369,6 +376,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
     async def _record_stats(self, data: CirrusData) -> None:
         """Write the links whose counters Cirrus refreshed this poll to the history database (in an executor)."""
         if not self._stats_on():
+            self.insights = []
             return
         rows: list[dict] = []
         for c in data.clients.values():
@@ -396,6 +404,47 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 self._stats_maintained = now
         except Exception as err:  # noqa: BLE001  the history must never break the refresh
             _LOGGER.warning("Link stats history write failed: %s", err)
+            return
+        if rows or now - self._insights_at > 300:
+            await self._run_insights(data, now)
+
+    def _insight_links(self, data: CirrusData) -> list[dict]:
+        links = []
+        for mac, c in data.clients.items():
+            if c.get("stat_key"):
+                links.append({"key": c["stat_key"], "kind": "wifi", "client_mac": norm_mac(mac),
+                              "device": c.get("apLocation") or c.get("apName"), "where": ""})
+        for serial, ports in data.port_stats.items():
+            dev = data.devices.get(serial) or {}
+            name = dev.get("name") or dev.get("friendlyName") or serial
+            for port, st in ports.items():
+                if st.get("key"):
+                    links.append({"key": st["key"], "kind": "port", "device": name, "device_mac": norm_mac(dev.get("macAddress")),
+                                  "where": f"Port {port}: ", "speed": st.get("ifSpeed"), "oper": st.get("ifOperStatus"),
+                                  "new_errors": st.get("new_errors")})
+        return links
+
+    async def _run_insights(self, data: CirrusData, now: float) -> None:
+        """Look for odd behaviour in the link history; fire an event for each new finding."""
+        opts = self.config_entry.options
+        rules = opts.get(CONF_INSIGHT_RULES, DEFAULT_RULES)
+        self._insights_at = now
+        if not rules or not self.stats_db:
+            self.insights = []
+            return
+        try:
+            found, new = await self.hass.async_add_executor_job(
+                self.insight_engine.evaluate, self.stats_db, self._insight_links(data), list(rules),
+                float(opts.get(CONF_INSIGHT_SUSTAINED, DEFAULT_SUSTAINED_MBPS)), now,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Link insights failed: %s", err)
+            return
+        self.insights = found
+        for a in new:
+            if not a["acknowledged"]:
+                self.hass.bus.async_fire(EVENT_INSIGHT, {k: a.get(k) for k in (
+                    "id", "rule", "type", "severity", "reason", "device", "device_mac", "client_mac", "key")})
 
     async def async_link_history(self, key: str, rng: str) -> dict:
         if not self.stats_db:
@@ -1362,6 +1411,18 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if not self.data:
             return 0
         wanted = set(ids or [])
+        mine = {i for i in wanted if i.startswith("ins:")}
+        if mine:
+            # Link insights live here, not in Cirrus: dismissing one hides it for a day.
+            if self.stats_db:
+                await self.hass.async_add_executor_job(self.stats_db.dismiss, list(mine), time.time() + DISMISS_SECONDS)
+            for a in self.insights:
+                if a["id"] in mine:
+                    a["acknowledged"] = True
+            wanted -= mine
+            if not wanted:
+                self.async_set_updated_data(self.data)
+                return len(mine)
         mac = norm_mac(client_mac) if client_mac else None
         targets = [
             a

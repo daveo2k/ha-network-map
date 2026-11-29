@@ -27,7 +27,10 @@ from homeassistant.helpers.selector import (
 )
 
 from .api import CirrusApiError, CirrusAuthError, CirrusClient
+from .insights import DEFAULT_RULES, DEFAULT_SUSTAINED_MBPS, RULES as INSIGHT_RULES
 from .const import (
+    CONF_INSIGHT_RULES,
+    CONF_INSIGHT_SUSTAINED,
     CONF_STATS_HISTORY,
     CONF_STATS_KEEP_DAYS,
     DEFAULT_STATS_KEEP_DAYS,
@@ -516,6 +519,8 @@ class CirrusOptionsFlow(OptionsFlow):
                     CONF_LINK_STATS: bool(user_input.get(CONF_LINK_STATS, True)),
                     CONF_STATS_HISTORY: bool(user_input.get(CONF_STATS_HISTORY, True)),
                     CONF_STATS_KEEP_DAYS: int(user_input[CONF_STATS_KEEP_DAYS]),
+                    CONF_INSIGHT_RULES: list(user_input.get(CONF_INSIGHT_RULES, [])),
+                    CONF_INSIGHT_SUSTAINED: float(user_input[CONF_INSIGHT_SUSTAINED]),
                     # Never faster than the main poll: the port counters are read during it.
                     CONF_PORT_STATS_INTERVAL: max(
                         int(user_input[CONF_PORT_STATS_INTERVAL]), int(user_input[CONF_SCAN_INTERVAL])
@@ -544,6 +549,15 @@ class CirrusOptionsFlow(OptionsFlow):
                     vol.Required(
                         CONF_STATS_KEEP_DAYS, default=opts.get(CONF_STATS_KEEP_DAYS, DEFAULT_STATS_KEEP_DAYS)
                     ): NumberSelector(NumberSelectorConfig(min=7, max=365, step=1, unit_of_measurement="days")),
+                    vol.Optional(CONF_INSIGHT_RULES, default=list(opts.get(CONF_INSIGHT_RULES, DEFAULT_RULES))): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[{"value": k, "label": v} for k, v in INSIGHT_RULES.items()],
+                            multiple=True, mode=SelectSelectorMode.LIST,
+                        )
+                    ),
+                    vol.Required(
+                        CONF_INSIGHT_SUSTAINED, default=opts.get(CONF_INSIGHT_SUSTAINED, DEFAULT_SUSTAINED_MBPS)
+                    ): NumberSelector(NumberSelectorConfig(min=1, max=10000, step=1, unit_of_measurement="Mb/s")),
                     **_panel_schema(opts),
                 }
             ),

@@ -300,7 +300,8 @@ def ws_topology(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                 "port_names": dict(coordinator.store.port_labels.get("*", {})),
                 "ipam": coordinator.data.ipam,
                 # Every unacknowledged alert (so counts are right) plus the newest acknowledged ones.
-                "alerts": [a for a in coordinator.data.alerts if not a["acknowledged"]]
+                "alerts": coordinator.insights
+                + [a for a in coordinator.data.alerts if not a["acknowledged"]]
                 + [a for a in coordinator.data.alerts if a["acknowledged"]][:200],
                 "alerts_error": coordinator.data.alerts_error,
                 "firewall": coordinator.data.firewall,

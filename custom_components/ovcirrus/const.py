@@ -79,6 +79,9 @@ CONF_STATS_HISTORY = "stats_history"  # record link stats to the SQLite history 
 CONF_STATS_KEEP_DAYS = "stats_keep_days"
 DEFAULT_STATS_KEEP_DAYS = 30
 STATS_DB_FILE = "ovcirrus_stats.db"
+CONF_INSIGHT_RULES = "insight_rules"  # which link insight rules run (empty: none)
+CONF_INSIGHT_SUSTAINED = "insight_sustained_mbps"
+EVENT_INSIGHT = "ovcirrus_insight"
 
 EVENT_NEW_CLIENT = "ovcirrus_new_client"
 EVENT_ALERT = "ovcirrus_alert"

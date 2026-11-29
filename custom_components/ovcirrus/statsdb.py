@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS hourly (
     down REAL, up REAL, bdown REAL, bup REAL, rssi REAL, snr REAL, phy_down REAL, phy_up REAL,
     PRIMARY KEY (key, ts)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dismissed (id TEXT PRIMARY KEY, until INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS raw_ts ON raw (ts);
 CREATE INDEX IF NOT EXISTS hourly_ts ON hourly (ts);
 """
@@ -172,6 +173,48 @@ class LinkStatsDB:
                 for key, d, u in q.fetchall():
                     out.setdefault(key, {})[name] = [round(d or 0), round(u or 0)]
         return out
+
+    # ---- for the insight rules ---------------------------------------------------
+    def recent(self, since: float, now: float) -> dict[str, list[tuple]]:
+        """Raw rows since a time, per link: {key: [(ts, down, up, rssi), ...]} oldest first."""
+        out: dict[str, list[tuple]] = {}
+        with self._lock:
+            for key, ts, d, u, r in self._conn().execute(
+                "SELECT key, ts, down, up, rssi FROM raw WHERE ts >= ? AND ts <= ? ORDER BY key, ts", (int(since), int(now))
+            ):
+                out.setdefault(key, []).append((ts, d, u, r))
+        return out
+
+    def hourly_profile(self, since: float, now: float) -> dict[str, list[tuple]]:
+        """Hourly averages since a time, per link: {key: [(hour start ts, down, up), ...]}."""
+        out: dict[str, list[tuple]] = {}
+        with self._lock:
+            for key, ts, d, u in self._conn().execute(
+                "SELECT key, ts, down, up FROM hourly WHERE ts >= ? AND ts <= ? ORDER BY key, ts", (int(since), int(now))
+            ):
+                out.setdefault(key, []).append((ts, d, u))
+        return out
+
+    def first_seen(self) -> dict[str, int]:
+        """When each link's history starts."""
+        with self._lock:
+            return dict(self._conn().execute(
+                "SELECT key, MIN(ts) FROM (SELECT key, MIN(ts) AS ts FROM hourly GROUP BY key"
+                " UNION ALL SELECT key, MIN(ts) FROM raw GROUP BY key) GROUP BY key"
+            ).fetchall())
+
+    def dismiss(self, ids: list[str], until: float) -> None:
+        with self._lock:
+            db = self._conn()
+            db.executemany("INSERT OR REPLACE INTO dismissed (id, until) VALUES (?, ?)", [(i, int(until)) for i in ids])
+            db.commit()
+
+    def dismissed(self, now: float) -> set[str]:
+        with self._lock:
+            db = self._conn()
+            db.execute("DELETE FROM dismissed WHERE until < ?", (int(now),))
+            db.commit()
+            return {r[0] for r in db.execute("SELECT id FROM dismissed")}
 
     def size(self) -> dict:
         with self._lock:

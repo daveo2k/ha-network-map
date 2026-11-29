@@ -2396,6 +2396,11 @@ class OvCirrusNetworkMap extends HTMLElement {
       ${h ? histChart(h, metric) : `<div class="muted hempty">Loading history…</div>`}${src ? `<div class="muted hempty">${esc(src)}</div>` : ""}`;
   }
 
+  _insightLine(site, key) {
+    const mine = (site?.alerts || []).filter((a) => a.source === "insight" && a.key && a.key === key && !a.acknowledged);
+    return mine.map((a) => `<div class="insline ${esc(a.severity)}"><ha-icon icon="mdi:lightbulb-alert-outline"></ha-icon><b>${esc(a.type)}</b> <span>${esc(a.reason || "")}</span></div>`).join("");
+  }
+
   _connBlock(n, site) {
     if (n?.graphic?.type === "switch" && n.graphic.stats) {
       const sel = this._swPort?.id === n.id ? this._swPort.n : this._defaultPort(n);
@@ -2421,7 +2426,7 @@ class OvCirrusNetworkMap extends HTMLElement {
           t("Errors", esc(String(w.errors)), `<small>${esc(w.discards)} discards${w.newErrors ? ` · ${esc(w.newErrors)} new` : ""}</small>`),
           t("Port", esc(st.port || "–"), `<small>${esc([st.switch, num(st.ifMtu) && `MTU ${st.ifMtu}`].filter(Boolean).join(" · "))}</small>`),
         ].join("")}</div>
-        <div class="muted hempty">Traffic now is the average over the switch's last counter refresh in Cirrus${st.interval ? ` (${esc(Math.round(st.interval / 60))} min)` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div>${this._linkGraph(st.key, site, false)}</div>`;
+        <div class="muted hempty">Traffic now is the average over the switch's last counter refresh in Cirrus${st.interval ? ` (${esc(Math.round(st.interval / 60))} min)` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div>${this._insightLine(site, st.key)}${this._linkGraph(st.key, site, false)}</div>`;
     }
     const s = w.s;
     const tile = (label, value, extra = "") => `<div class="ctile"><span>${esc(label)}</span><b>${value}</b>${extra}</div>`;
@@ -2435,7 +2440,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     ].join("");
     return `<div class="conn"><div class="psec">Connection${w.sub ? `<span class="muted"> · ${esc(w.sub)}</span>` : ""}</div>
       <div class="ctiles">${tiles}</div>
-      ${this._linkGraph(s.stat_key, site, true, n.mac)}</div>`;
+      ${this._insightLine(site, s.stat_key)}${this._linkGraph(s.stat_key, site, true, n.mac)}</div>`;
   }
 
   // ---------- the Connections tab: every client's link in one sortable table ----------
@@ -3184,16 +3189,16 @@ class OvCirrusNetworkMap extends HTMLElement {
                 const open = this._alertOpen === a.id;
                 return `<tr class="alertrow${a.acknowledged ? " acked" : ""}${open ? " open" : ""}" data-q="${esc(q)}" data-alert="${esc(a.id)}" data-open="${a.acknowledged ? "" : "1"}" title="Click for details"><td title="${esc(when)}">${esc(ago(a.time))}</td>
                   <td><span class="pill sev ${esc(a.severity || "")}">${esc(a.severity || "–")}</span></td>
-                  <td><b>${esc(a.type || "Alert")}</b>${a.reason ? `<div class="muted">${esc(a.reason)}</div>` : ""}</td>
+                  <td><b>${esc(a.type || "Alert")}</b>${a.source === "insight" ? ` <span class="pill insight" title="Found by Home Assistant in the link stats history, not by Cirrus">Insight</span>` : ""}${a.reason ? `<div class="muted">${esc(a.reason)}</div>` : ""}</td>
                   <td>${a.device_mac && this._macOnMap(a.device_mac) ? macCell(a.device_mac) : esc(a.device || "")}${a.ssid ? `<div class="muted">${esc(a.ssid)}</div>` : ""}</td>
                   <td>${macCell(a.client_mac)}</td>${
                     this._isAdmin
-                      ? `<td>${a.acknowledged ? `<ha-icon class="ackd" icon="mdi:check" title="Acknowledged"></ha-icon>` : `<button class="ackbtn" data-ack="${esc(a.id)}" ${canAck ? "" : "disabled"} title="Acknowledge (also in Cirrus)"><ha-icon icon="mdi:check"></ha-icon></button>`}</td>`
+                      ? `<td>${a.acknowledged ? `<ha-icon class="ackd" icon="mdi:check" title="Acknowledged"></ha-icon>` : `<button class="ackbtn" data-ack="${esc(a.id)}" ${canAck ? "" : "disabled"} title="${a.source === "insight" ? "Dismiss for a day" : "Acknowledge (also in Cirrus)"}"><ha-icon icon="mdi:check"></ha-icon></button>`}</td>`
                       : ""
                   }</tr>${open ? `<tr class="alertdetail" data-q="${esc(q)}"><td colspan="${this._isAdmin ? 6 : 5}">${this._alertDetail(a, all)}</td></tr>` : ""}`;
               })
               .join("")}</tbody></table>`
-          : `<div class="empty">${all.length ? "No alerts match." : "No alerts from Cirrus for this site."}</div>`
+          : `<div class="empty">${all.length ? "No alerts match." : "No alerts from Cirrus and no link insights for this site."}</div>`
       }`;
   }
 
@@ -3220,6 +3225,15 @@ class OvCirrusNetworkMap extends HTMLElement {
       return `<div><b>${others.length}</b> other alert${others.length > 1 ? "s" : ""} for this ${label} in the last 7 days: ${Object.entries(byType)
         .sort((p, q) => q[1] - p[1]).map(([t, n]) => `${esc(t)} <span class="muted">×${n}</span>`).join(", ")}</div>`;
     };
+    if (a.source === "insight") {
+      const site = this._sites?.[this._siteIdx];
+      const wifi = String(a.key || "").startsWith("wifi:");
+      if (wifi && !this._histMetric) this._histMetric = a.rule === "signal" ? "signal" : "rate";
+      return `<div class="alertdet"><div class="adbox wide"><h4>${esc(a.type)}</h4><div>${esc(a.reason || "")}</div>
+          <div class="muted">First seen ${esc(when(a.time))}. Found by Home Assistant in the link stats history; it clears by itself when the link is back to normal.</div>
+          <div class="conn">${this._linkGraph(a.key, site, wifi, a.client_mac)}</div></div>
+        ${nodeBox(a.device_mac, "Device")}${nodeBox(a.client_mac, "Client")}</div>`;
+    }
     const d = this._alertDet?.[a.id];
     let cirrus;
     if (!d || d.loading) cirrus = `<div class="muted">Loading more from Cirrus…</div>`;
@@ -3268,7 +3282,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     this._alertOpen = this._alertOpen === id ? null : id;
     this._alertDet = this._alertDet || {};
     const site = this._sites?.[this._siteIdx];
-    if (this._alertOpen && site && !this._alertDet[id]?.fields) {
+    if (this._alertOpen && site && !String(id).startsWith("ins:") && !this._alertDet[id]?.fields) {
       this._alertDet[id] = { loading: true };
       this._render();
       try {
@@ -4112,7 +4126,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       const ids = [...root.querySelectorAll(".listview tr[data-alert][data-open='1']")]
         .filter((tr) => !tr.hidden)
         .map((tr) => tr.dataset.alert);
-      if (ids.length && confirm(`Acknowledge ${ids.length} alert${ids.length > 1 ? "s" : ""} in Cirrus?`)) this._ackAlerts(ids);
+      if (ids.length && confirm(`Acknowledge ${ids.length} alert${ids.length > 1 ? "s" : ""}? Cirrus alerts are acknowledged in Cirrus; insights are dismissed for a day.`)) this._ackAlerts(ids);
     });
     root.querySelector("[data-regopen]")?.addEventListener("click", () => this._openRegister());
     root.querySelector("[data-regclose]")?.addEventListener("click", () => {
@@ -4675,6 +4689,13 @@ const STYLE = `
   .alertdot.error { background:var(--error-color,#db4437); }
   .node.big .alertdot { min-width:calc(var(--bs) * 0.9); height:calc(var(--bs) * 0.9); line-height:calc(var(--bs) * 0.9);
     border-radius:calc(var(--bs) * 0.45); font-size:calc(var(--bs) * 0.55); left:2px; top:2px; }
+  .pill.insight { background:color-mix(in srgb, var(--primary-color) 16%, transparent); color:var(--primary-color); font-size:10px; vertical-align:1px; }
+  .insline { display:flex; gap:6px; align-items:flex-start; margin:8px 0 2px; padding:6px 8px; border-radius:8px; font-size:12px;
+    background:color-mix(in srgb, var(--warning-color, #f59e0b) 12%, transparent); }
+  .insline.major { background:color-mix(in srgb, var(--error-color, #ef4444) 12%, transparent); }
+  .insline.info { background:color-mix(in srgb, var(--primary-color) 10%, transparent); }
+  .insline ha-icon { --mdc-icon-size:16px; flex:none; }
+  .insline span { color:var(--secondary-text-color); }
   .ualerts { display:grid; gap:4px; margin:4px 0 8px; }
   .ualert { display:flex; align-items:center; gap:6px; font-size:12px; padding:5px 8px; border-radius:6px;
     background:color-mix(in srgb, var(--warning-color,#ffa600) 15%, transparent); }

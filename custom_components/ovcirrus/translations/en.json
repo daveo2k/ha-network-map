@@ -90,13 +90,17 @@
           "link_stats": "Link stats (hover card, Connection section, Connections tab)",
           "port_stats_interval": "Read switch port counters every",
           "stats_history": "Record link stats history (graphs and usage)",
-          "stats_keep_days": "Keep link stats history for"
+          "stats_keep_days": "Keep link stats history for",
+          "insight_rules": "Link insights (odd behaviour shown in Alerts)",
+          "insight_sustained_mbps": "Sustained heavy traffic threshold"
         },
         "data_description": {
           "link_stats": "Signal, link speed and traffic for each link. Wireless stats come with the client poll; wired ones need one extra Cirrus call.",
           "port_stats_interval": "Never faster than the Cirrus poll interval. Cirrus itself refreshes switch port counters every few minutes.",
           "stats_history": "Saved to /config/ovcirrus_stats.db each time Cirrus refreshes its counters (about every 5 minutes). Needs Link stats on.",
-          "stats_keep_days": "5-minute detail is kept for 7 days, hourly averages for this long."
+          "stats_keep_days": "5-minute detail is kept for 7 days, hourly averages for this long.",
+          "insight_rules": "Checks the link stats history after each Cirrus refresh. The time-of-day rules start once a link has 7 days of history. Each new finding also fires an ovcirrus_insight event for automations.",
+          "insight_sustained_mbps": "Flag a link that stays above this, either way, for 30 minutes."
         }
       },
       "clients": {
