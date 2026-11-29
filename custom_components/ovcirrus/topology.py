@@ -925,6 +925,13 @@ def build_site_map(
             graphic = switch_graphic(node.get("model"), ports_by_serial.get(serial, []), labels,
                                      extras.port_layouts.get(model_slug(node.get("model"))),
                                      extras.port_vlans.get(serial or ""))
+            # Every front-panel port's counters (one interface-list call covers the whole switch), so the card
+            # can show the stats of whichever port is clicked on the graphic.
+            graphic["stats"] = {
+                str(_port_index(p)): port_stat(key, p)
+                for p in (extras.port_stats.get(serial or "", {}) if extras else {})
+                if p.startswith("1/1/") and _port_index(p)
+            }
             ups = [p for p in graphic["ports"].values() if p.get("up")]
             if graphic["known"]:
                 details.insert(1, ("Ports up", f"{len(ups)} of {len(graphic['ports'])}"))

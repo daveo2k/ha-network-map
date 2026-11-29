@@ -158,7 +158,8 @@ function switchSvg(g) {
     const vl = p ? [p.u?.length ? `untagged ${p.u.join(", ")}` : "", p.t?.length ? `tagged ${p.t.join(", ")}` : ""].filter(Boolean).join(" · ") : "";
     const tip = `1/1/${n} · ${p ? (p.admin ? (p.up ? "up" : "down") : "disabled") : "no data"}${p?.label ? " · " + p.label : ""}${vl ? " · VLAN " + vl : ""}`;
     const inVlan = p && VLAN_SELECTED !== null && carries({ untagged: p.u, tagged: p.t }, VLAN_SELECTED);
-    parts.push(`<g class="port ${p?.label ? "linked" : ""} ${inVlan ? "invlan" : ""}" ${inVlan ? `style="--c:${vlanColor(VLAN_SELECTED)}"` : ""}><title>${esc(tip)}</title>
+    const stat = g.stats?.[String(n)];
+    parts.push(`<g class="port ${p?.label ? "linked" : ""} ${inVlan ? "invlan" : ""} ${stat ? "hasstats" : ""} ${String(g._sel) === String(n) ? "psel" : ""}" ${stat ? `data-swport="${n}"` : ""} ${inVlan ? `style="--c:${vlanColor(VLAN_SELECTED)}"` : ""}><title>${esc(tip)}</title>
       <text class="sw-pn ${cls}" x="${x + w / 2}" y="${numY}">${n}</text>
       <rect class="jack ${kind}" x="${x}" y="${y}" width="${w}" height="${PH}" rx="1.5"/>
       <rect class="led ${cls}" x="${x + w / 2 - 4}" y="${ledY}" width="8" height="3" rx="1.2"/></g>`);
@@ -607,18 +608,18 @@ async function shrinkPhoto(file) {
   }
 }
 
-function deviceGraphic(n, mini) {
+function deviceGraphic(n, mini, portSel = null) {
   const g = n.graphic;
   if (!g) return "";
   if (g.image) {
     const img = `<img class="${mini ? "photo-mini" : "photo"}" src="${esc(g.image)}" alt="${esc(g.model || n.name)}" loading="lazy">`;
     if (mini) return img;
     // Photo of the hardware; switches also keep the live port-LED panel underneath.
-    if (g.type === "switch") return `${img}<div class="sublabel">Live port status</div>${switchSvg(g)}`;
+    if (g.type === "switch") return `${img}<div class="sublabel">Live port status</div>${switchSvg({ ...g, _sel: portSel })}`;
     if (g.type === "gateway" && g.ports?.length) return `${img}<div class="sublabel">Live port status</div>${gatewaySvg(n.status, false, g)}`;
     return img;
   }
-  if (g.type === "switch") return mini ? switchMini(g) : switchSvg(g);
+  if (g.type === "switch") return mini ? switchMini(g) : switchSvg({ ...g, _sel: portSel });
   if (g.type === "ap") return apSvg(g, n.status, mini);
   if (g.type === "gateway") return gatewaySvg(n.status, mini, g);
   return "";
@@ -1952,7 +1953,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     const graphicBlock = !g && sel?.photo
       ? `<div class="pgraphic photo"><img class="photo" src="${esc(sel.photo)}" alt="${esc(sel.name)}"></div>`
       : g
-      ? `<div class="pgraphic ${esc(g.type)}">${deviceGraphic(sel, false)}</div>${
+      ? `<div class="pgraphic ${esc(g.type)}">${deviceGraphic(sel, false, this._swPort?.id === sel.id ? this._swPort.n : this._defaultPort(sel))}</div>${
           g.type === "switch"
             ? `<div class="legend"><span><i class="led up"></i>up</span><span><i class="led down"></i>down</span><span><i class="led off"></i>disabled</span><span><i class="swatch linked"></i>has neighbour</span></div>${
                 linked.length
@@ -2329,7 +2330,26 @@ class OvCirrusNetworkMap extends HTMLElement {
   }
 
   // ---------- link stats: the details panel's Connection section ----------
+  // The front-panel port whose stats a switch's panel shows: the one clicked, else its uplink.
+  _defaultPort(n) {
+    const g = n?.graphic;
+    if (!g?.stats) return null;
+    const up = (n.link?.links || []).map((m) => m.stats?.port).find(Boolean);
+    const idx = up && /^1\/1\/(\d+)$/.exec(up)?.[1];
+    return idx && g.stats[idx] ? idx : null;
+  }
+
   _connBlock(n, site) {
+    if (n?.graphic?.type === "switch" && n.graphic.stats) {
+      const sel = this._swPort?.id === n.id ? this._swPort.n : this._defaultPort(n);
+      const st = sel && n.graphic.stats[sel];
+      if (!st) {
+        return `<div class="conn"><div class="psec">Port stats</div><div class="muted hempty">Click a port on the switch above to see its traffic, speed and errors.</div></div>`;
+      }
+      const label = n.graphic.ports?.[sel]?.label;
+      return this._connBlock({ id: `${n.id}#${sel}`, port_stats: st, _portLabel: label }, site)
+        .replace('<div class="psec">Connection', `<div class="psec">Port 1/1/${esc(sel)}${label ? ` · ${esc(label)}` : ""}<span class="muted"> (click another port to switch)</span></div><div class="psec" hidden>Connection`);
+    }
     const w = linkInfo(n);
     if (!w) return "";
     if (w.kind === "wired") {
@@ -4006,6 +4026,13 @@ class OvCirrusNetworkMap extends HTMLElement {
         this._toggleAlert(tr.dataset.alert);
       })
     );
+    root.querySelectorAll("g.port[data-swport]").forEach((el) =>
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._swPort = { id: this._selected, n: el.dataset.swport };
+        this._render();
+      })
+    );
     root.querySelectorAll("[data-hmetric]").forEach((b) =>
       b.addEventListener("click", () => { this._histMetric = b.dataset.hmetric; this._render(); })
     );
@@ -4274,6 +4301,9 @@ const STYLE = `
   .conntable tr.connrow:hover { background:color-mix(in srgb, var(--primary-color) 7%, transparent); }
   .conntable td .muted { font-size:11px; }
   .connnote { margin-top:8px; font-size:11.5px; }
+  svg.switch g.port.hasstats { cursor:pointer; }
+  svg.switch g.port.hasstats:hover .jack { stroke:var(--primary-color); }
+  svg.switch g.port.psel .jack { stroke:var(--primary-color); stroke-width:2.2; fill:color-mix(in srgb, var(--primary-color) 25%, transparent); }
   path.hit { fill:none; stroke:transparent; stroke-width:14; pointer-events:stroke; cursor:pointer; }
   path.hit.on { stroke:var(--primary-color); stroke-opacity:.35; stroke-width:5; }
   .lhover { position:absolute; z-index:6; min-width:250px; max-width:340px; padding:10px 12px; border-radius:10px; pointer-events:none;
