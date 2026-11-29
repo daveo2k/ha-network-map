@@ -233,6 +233,101 @@ function fmtRate(bytes) {
   if (bits < 1e9) return `${(bits / 1e6).toFixed(bits < 1e7 ? 1 : 0)} Mb/s`;
   return `${(bits / 1e9).toFixed(2)} Gb/s`;
 }
+// ---------- wireless link stats (a client's Cirrus session, passed as node.stats) ----------
+// Cirrus's own RSSI bands (its client RSSI chart): too strong above -25 dBm, excellent to -67, weak to -81.
+function wifiQuality(rssi) {
+  const r = num(rssi);
+  if (r === null) return null;
+  if (r > -25) return { label: "Too strong", cls: "warn" };
+  if (r >= -67) return { label: "Excellent", cls: "good" };
+  if (r >= -81) return { label: "Weak", cls: "warn" };
+  return { label: "Very weak", cls: "bad" };
+}
+// PHY rates come as whole numbers in kb/s (Cirrus shows 720.6 Mb/s for 720600); small values are taken as Mb/s.
+const phyMbps = (v) => {
+  const x = num(v);
+  return x === null ? null : x >= 10000 ? x / 1000 : x;
+};
+const fmtMbps = (m) => (m === null ? "–" : m >= 1000 ? `${(m / 1000).toFixed(2)} Gb/s` : `${m >= 100 ? Math.round(m) : m.toFixed(1)} Mb/s`);
+function fmtBytes(b) {
+  const x = num(b);
+  if (x === null) return "–";
+  if (x < 1e3) return `${x} B`;
+  if (x < 1e6) return `${(x / 1e3).toFixed(0)} kB`;
+  if (x < 1e9) return `${(x / 1e6).toFixed(x < 1e7 ? 1 : 0)} MB`;
+  return `${(x / 1e9).toFixed(2)} GB`;
+}
+function fmtDuration(s) {
+  const x = num(s);
+  if (x === null) return "–";
+  const d = Math.floor(x / 86400), h = Math.floor((x % 86400) / 3600), m = Math.floor((x % 3600) / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} m` : `${m} m`;
+}
+// Everything the hover card, the details panel and the Connections tab show for one wireless client.
+// Directions are the client's: down = to the client (Cirrus txBytes / txRate), up = from it (rxBytes / rxRate).
+// Current throughput (downRate/upRate) is taken as bits/s.
+function wifiInfo(n) {
+  const s = n?.stats;
+  if (!s) return null;
+  const q = wifiQuality(s.rssi);
+  const rx = phyMbps(s.rxRate), tx = phyMbps(s.txRate), max = phyMbps(s.rxWifiRate);
+  const bps = (v) => (num(v) === null ? "–" : fmtRate(num(v) / 8));
+  const gen = { be: "Wi-Fi 7", ax: "Wi-Fi 6", ac: "Wi-Fi 5", n: "Wi-Fi 4" }[(String(s.wifiMode || "").match(/802\.11(be|ax|ac|n)\b/) || [])[1]];
+  const mode = gen || String(s.wifiMode || "").trim();
+  const sub = [s.ap, mode, s.band && `${s.band}${s.channel ? ` ch ${s.channel}` : ""}`, s.ssid, num(s.vlanId) && `VLAN ${s.vlanId}`]
+    .filter(Boolean)
+    .join(" · ");
+  const rows = [
+    ["Signal", `${num(s.rssi) ?? "–"} dBm${num(s.signal) !== null ? ` · SNR ${s.signal} dB` : ""}`],
+    ["Link speed", `↓ ${fmtMbps(tx)}  ↑ ${fmtMbps(rx)}${max ? ` (max ${fmtMbps(max)})` : ""}`],
+    ["Traffic now", `↓ ${bps(s.downRate)}  ↑ ${bps(s.upRate)}`],
+    ["This session", `↓ ${fmtBytes(s.txBytes)}  ↑ ${fmtBytes(s.rxBytes)}`],
+    ["Connected", `${fmtDuration(s.sessionDuration)}${num(s.rxError) ? ` · ${s.rxError} errors` : ""}`],
+  ];
+  return { q, sub, rows, rssi: num(s.rssi), snr: num(s.signal), down: tx, up: rx, total: (num(s.txBytes) || 0) + (num(s.rxBytes) || 0), s };
+}
+// A small line chart of one client's Cirrus history (5-minute points). metric: signal | phy | traffic.
+function histChart(h, metric) {
+  const t = (p) => Date.parse(p.time);
+  const defs = {
+    signal: { src: h.signal, lines: [["RSSI", (p) => num(p.rssi), "dn"], ["Noise floor", (p) => num(p.noisefloor), "nf"]], fmt: (v) => `${Math.round(v)} dBm` },
+    phy: { src: h.phy, lines: [["↓ to client", (p) => phyMbps(p.tx_rate), "dn"], ["↑ from client", (p) => phyMbps(p.rx_rate), "up"]], fmt: fmtMbps },
+    traffic: { src: h.traffic, lines: [["↓ to client", (p) => num(p.tx), "dn"], ["↑ from client", (p) => num(p.rx), "up"]], fmt: fmtBytes },
+  }[metric];
+  const pts = (defs.src || []).filter((p) => !isNaN(t(p))).sort((a, b) => t(a) - t(b));
+  if (pts.length < 2) return `<div class="muted hempty">Cirrus has no ${metric === "phy" ? "link speed" : metric} history for this client in that range.</div>`;
+  const W = 320, H = 120, L = 46, R = 6, T = 8, B = 18;
+  const t0 = t(pts[0]), t1 = t(pts[pts.length - 1]);
+  const vals = defs.lines.flatMap(([, f]) => pts.map(f)).filter((v) => v !== null);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (metric !== "signal") lo = 0;
+  if (hi - lo < 1e-9) hi = lo + 1;
+  const pad = metric === "signal" ? 3 : 0;
+  lo -= pad; hi += pad;
+  const X = (x) => L + ((x - t0) / (t1 - t0 || 1)) * (W - L - R);
+  const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  const paths = defs.lines
+    .map(([, f, cls]) => {
+      let d = "", pen = "M";
+      for (const p of pts) {
+        const v = f(p);
+        if (v === null) { pen = "M"; continue; }
+        d += `${pen}${X(t(p)).toFixed(1)},${Y(v).toFixed(1)} `;
+        pen = "L";
+      }
+      return `<path class="hl-${cls}" d="${d}"/>`;
+    })
+    .join("");
+  const span = t1 - t0;
+  const tl = (x) => { const d = new Date(x); return span > 36 * 3600e3 ? d.toLocaleDateString([], { weekday: "short" }) : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); };
+  const axis = `<text x="${L - 4}" y="${T + 8}" text-anchor="end">${esc(defs.fmt(hi - pad))}</text><text x="${L - 4}" y="${H - B}" text-anchor="end">${esc(defs.fmt(lo + pad))}</text>
+    <text x="${L}" y="${H - 4}">${esc(tl(t0))}</text><text x="${W - R}" y="${H - 4}" text-anchor="end">${esc(tl(t1))}</text>
+    <line x1="${L}" y1="${H - B}" x2="${W - R}" y2="${H - B}" class="hax"/>`;
+  const key = defs.lines.map(([label, , cls]) => `<span><i class="key hl-${cls}"></i>${esc(label)}</span>`).join("");
+  return `<svg class="hchart" viewBox="0 0 ${W} ${H}" role="img">${axis}${paths}</svg><div class="hkey">${key}</div>`;
+}
+const qBadge = (q) => (q ? `<span class="qbadge ${q.cls}">${esc(q.label)}</span>` : "");
+
 // how busy a link is: share of the link speed (Mbps) used in the busier direction
 function linkLoad(rx, tx, speed) {
   const sp = num(speed);
@@ -572,7 +667,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     this._tab = "map"; // map | ip | access | alerts
     try {
       const t = localStorage.getItem(TAB_KEY);
-      if (["map", "ip", "access", "alerts"].includes(t)) this._tab = t;
+      if (["map", "ip", "access", "conn", "alerts"].includes(t)) this._tab = t;
     } catch (e) {
       // storage blocked: start on the map
     }
@@ -1431,7 +1526,9 @@ class OvCirrusNetworkMap extends HTMLElement {
     // The fan's dot is drawn once per parent (with its first client line), on top of the lines.
     const dots = (this._fanDots ||= new Set());
     const dot = fan && !dots.has(f.id) ? (dots.add(f.id), `<circle class="fandot" cx="${r(x1)}" cy="${r(y1)}" r="3.5"/>`) : "";
-    if (!vlans.length) return `<path class="${lineCls(e.status, members[0])}" d="${curve(0)}"/>${dot}`;
+    // A client with link stats gets a wide invisible line over its own, which shows the hover card.
+    const hit = t.stats ? `<path class="hit" data-hc="${esc(t.id)}" d="${curve(0)}"/>` : "";
+    if (!vlans.length) return `<path class="${lineCls(e.status, members[0])}" d="${curve(0)}"/>${dot}${hit}`;
     const n = vlans.length;
     return vlans
       .map((v, i) => {
@@ -1442,7 +1539,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         // Each line starts its dashes at a different point, so the dashes of a bundle never line up in stripes.
         return `<path class="${cls}" style="--c:${vlanColor(v.id)};stroke-dashoffset:${(i * 3) % 10}" d="${curve(k)}"><title>VLAN ${esc(v.id)}${esc(name)} (${v.tagged ? "tagged" : "untagged"})</title></path>`;
       })
-      .join("") + dot;
+      .join("") + dot + hit;
   }
 
   // After placement: shift everything into view and resolve edge end points.
@@ -1787,7 +1884,7 @@ class OvCirrusNetworkMap extends HTMLElement {
             vkey
               ? `<div class="vkeyfloat" data-x="${vkey.x * zoom}" style="left:${vkey.x * zoom}px;top:${vkey.y * zoom}px;transform:scale(${zoom})">${vkey.html}</div>`
               : ""
-          }`;
+          }<div class="lhover" hidden></div>`;
     }
 
     const s = site?.summary || {};
@@ -1952,7 +2049,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     const panel = sel
       ? `<div class="panel ${g?.type === "switch" ? "wide xwide" : sel.unifi ? "wide" : ""}"><div class="ptitle"><ha-icon icon="${esc(sel.icon)}"></ha-icon><b>${esc(sel.name)}</b>
            ${sel.is_new ? `<span class="new inline">NEW</span>` : ""}<button class="close" data-close>×</button></div>${graphicBlock}
-           ${speedBlock}${this._unifiBlock(sel)}
+           ${this._connBlock(sel, site)}${speedBlock}${this._unifiBlock(sel)}
            <table>${(sel.details || []).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>
            ${servicesBlock}${editBlock}${photoBlock}${deviceActions}</div>`
       : "";
@@ -1991,6 +2088,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         <div class="viewport${this._tab === "map" ? "" : " listview"}" style="${cfg.height === "fill" ? "" : `height:${cfg.height}px`}">${
           this._error && !site ? `<div class="empty">${esc(this._error)}</div>`
           : this._tab === "ip" ? this._ipamView(site)
+          : this._tab === "conn" ? this._connView(site)
           : this._tab === "alerts" ? this._alertsView(site)
           : this._tab === "access" ? this._accessView(site)
           : body}</div>
@@ -2048,6 +2146,44 @@ class OvCirrusNetworkMap extends HTMLElement {
       place();
       vp.addEventListener("scroll", place, { passive: true });
     }
+    // Hover card on a client's line: the link stats Cirrus reports for that wireless session.
+    const card = vp && vp.querySelector(".lhover");
+    if (card) {
+      const hide = () => {
+        card.hidden = true;
+        vp.querySelectorAll("path.hit.on").forEach((h) => h.classList.remove("on"));
+      };
+      vp.querySelectorAll("path.hit").forEach((h) => {
+        const show = (ev) => {
+          const n = this._index?.get(h.dataset.hc);
+          const w = wifiInfo(n);
+          if (!w) return;
+          if (card.hidden || card.dataset.for !== n.id) {
+            card.dataset.for = n.id;
+            card.innerHTML = `<div class="lhhead">${qBadge(w.q)}<b>${esc(n.name)} ↔ ${esc(w.s.ap || "AP")}</b></div>
+              ${w.sub ? `<div class="lhsub">${esc(w.sub)}</div>` : ""}
+              <table>${w.rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>`;
+            card.hidden = false;
+            vp.querySelectorAll("path.hit.on").forEach((x) => x !== h && x.classList.remove("on"));
+            h.classList.add("on");
+          }
+          const box = vp.getBoundingClientRect();
+          let x = ev.clientX - box.left + vp.scrollLeft + 16;
+          let y = ev.clientY - box.top + vp.scrollTop + 16;
+          if (x + card.offsetWidth > vp.scrollLeft + vp.clientWidth - 8) x -= card.offsetWidth + 32;
+          if (y + card.offsetHeight > vp.scrollTop + vp.clientHeight - 8) y -= card.offsetHeight + 32;
+          card.style.left = `${Math.max(vp.scrollLeft + 4, x)}px`;
+          card.style.top = `${Math.max(vp.scrollTop + 4, y)}px`;
+        };
+        h.addEventListener("pointermove", show);
+        h.addEventListener("pointerleave", hide);
+        // A tap selects the client, so its details panel (with the full Connection section) opens.
+        h.addEventListener("click", () => {
+          this._selected = h.dataset.hc;
+          this._render();
+        });
+      });
+    }
     const panelEl = this.shadowRoot.querySelector(".panel");
     if (panelEl && panelScroll) panelEl.scrollTop = panelScroll;
     this._panelFor = this._selected;
@@ -2092,7 +2228,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     return `<div class="tabs" role="group" aria-label="View">${tab("map", "mdi:graph-outline", "Map")}${tab(
       "ip", "mdi:ip-network-outline", "Addresses",
       conflicts ? `<span class="count bad" title="${conflicts} address conflict${conflicts > 1 ? "s" : ""}">${conflicts}</span>` : ""
-    )}${tab("access", "mdi:shield-lock-outline", "Access")}${tab(
+    )}${tab("access", "mdi:shield-lock-outline", "Access")}${tab("conn", "mdi:access-point-network", "Connections")}${tab(
       "alerts", "mdi:alert-outline", "Alerts",
       active.length ? `<span class="count${worst <= 1 ? " bad" : worst <= 3 ? " warnc" : ""}">${active.length}</span>` : ""
     )}</div>`;
@@ -2154,6 +2290,102 @@ class OvCirrusNetworkMap extends HTMLElement {
     this._selected = node.id;
     this._render();
     this.shadowRoot.querySelector(`.node[data-id="${CSS.escape(node.id)}"]`)?.scrollIntoView({ block: "center", inline: "center" });
+  }
+
+  // ---------- link stats: the details panel's Connection section ----------
+  _connBlock(n, site) {
+    const w = wifiInfo(n);
+    if (!w) return "";
+    const metric = this._histMetric || "signal";
+    const hours = this._histHours || 1;
+    const key = `${n.mac}|${hours}`;
+    const h = (this._hist ||= {})[key];
+    if (!h && n.mac && site?.entry_id && !(this._histBusy ||= new Set()).has(key)) {
+      this._histBusy.add(key);
+      this._hass
+        .callWS({ type: "ovcirrus/client_history", entry_id: site.entry_id, mac: n.mac, hours })
+        .then((r) => (this._hist[key] = r))
+        .catch((e) => (this._hist[key] = { error: e?.message || String(e) }))
+        .finally(() => {
+          this._histBusy.delete(key);
+          if (this._selected === n.id) this._render();
+        });
+    }
+    const s = w.s;
+    const tile = (label, value, extra = "") => `<div class="ctile"><span>${esc(label)}</span><b>${value}</b>${extra}</div>`;
+    const tiles = [
+      tile("Quality", qBadge(w.q) || "–"),
+      tile("Signal", `${w.rssi ?? "–"} dBm`, w.snr !== null ? `<small>SNR ${w.snr} dB</small>` : ""),
+      tile("Link speed", `↓ ${esc(fmtMbps(w.down))}`, `<small>↑ ${esc(fmtMbps(w.up))}</small>`),
+      tile("This session", esc(fmtBytes(w.total)), `<small>↓ ${esc(fmtBytes(s.txBytes))} ↑ ${esc(fmtBytes(s.rxBytes))}</small>`),
+      tile("Connected", esc(fmtDuration(s.sessionDuration)), num(s.rxError) ? `<small>${esc(s.rxError)} errors</small>` : ""),
+      tile("Radio", esc([s.band, s.channel && `ch ${s.channel}`].filter(Boolean).join(" ") || "–"), s.wifiMode ? `<small>${esc(s.wifiMode)}</small>` : ""),
+    ].join("");
+    const chip = (attr, v, cur, label) => `<button class="vchip clear${String(v) === String(cur) ? " on" : ""}" style="--c:var(--primary-color)" ${attr}="${v}">${label}</button>`;
+    const graph = !h
+      ? `<div class="muted hempty">Loading history from Cirrus…</div>`
+      : h.error
+        ? `<div class="muted hempty">Couldn't load the history: ${esc(h.error)}</div>`
+        : histChart(h, metric);
+    return `<div class="conn"><div class="psec">Connection${w.sub ? `<span class="muted"> · ${esc(w.sub)}</span>` : ""}</div>
+      <div class="ctiles">${tiles}</div>
+      <div class="hchips">${chip("data-hmetric", "signal", metric, "Signal")}${chip("data-hmetric", "phy", metric, "Link speed")}${chip("data-hmetric", "traffic", metric, "Traffic")}
+        <span class="gap"></span>${chip("data-hhours", 1, hours, "1h")}${chip("data-hhours", 24, hours, "1d")}${chip("data-hhours", 168, hours, "1w")}</div>
+      ${graph}</div>`;
+  }
+
+  // ---------- the Connections tab: every client's link in one sortable table ----------
+  _connRows(site) {
+    const rows = [];
+    const walk = (n) => {
+      const w = wifiInfo(n);
+      if (w) rows.push({ n, w });
+      for (const g of n.groups || []) for (const c of g.children || []) walk(c);
+    };
+    if (site?.root) walk(site.root);
+    return rows;
+  }
+
+  _connView(site) {
+    const all = this._connRows(site);
+    if (!all.length) return `<div class="empty">No wireless clients with link stats from Cirrus yet.</div>`;
+    const f = this._conFilter || "all";
+    const poor = (r) => r.w.q && r.w.q.cls !== "good";
+    const shown = all.filter((r) => f === "all" || f === "wireless" || (f === "poor" && poor(r)));
+    const { key = "quality", dir = 1 } = this._conSort || {};
+    const qRank = (r) => (r.w.q ? { bad: 0, warn: 1, good: 2 }[r.w.q.cls] : 3);
+    const val = {
+      name: (r) => String(r.n.name || "").toLowerCase(),
+      via: (r) => String(r.w.s.ap || "").toLowerCase(),
+      quality: (r) => qRank(r) * 1000 + (r.w.rssi ?? 0),
+      signal: (r) => r.w.rssi ?? -999,
+      speed: (r) => r.w.down ?? -1,
+      now: (r) => num(r.w.s.downRate) ?? -1,
+      total: (r) => r.w.total,
+      time: (r) => num(r.w.s.sessionDuration) ?? -1,
+    }[key] || ((r) => 0);
+    shown.sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * dir);
+    const th = (k, label, cls = "") =>
+      `<th class="sortable${cls}${k === key ? " sorted" : ""}" data-csort="${k}">${label}${k === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`;
+    const bps = (v) => (num(v) === null ? "–" : fmtRate(num(v) / 8));
+    const row = ({ n, w }) => {
+      const s = w.s;
+      return `<tr class="connrow" data-cmac="${esc(n.mac || "")}" data-q="${esc(`${n.name} ${n.ip || ""} ${s.ap || ""} ${s.ssid || ""}`.toLowerCase())}">
+        <td><b>${esc(n.name)}</b><div class="muted">${esc(n.ip || "")}</div></td>
+        <td>${esc(s.ap || "–")}<div class="muted">${esc([s.band, s.ssid].filter(Boolean).join(" · "))}</div></td>
+        <td>${qBadge(w.q)}</td>
+        <td class="num">${w.rssi ?? "–"} dBm<div class="muted">${w.snr !== null ? `SNR ${w.snr} dB` : ""}</div></td>
+        <td class="num">↓ ${esc(fmtMbps(w.down))}<div class="muted">↑ ${esc(fmtMbps(w.up))}</div></td>
+        <td class="num">↓ ${esc(bps(s.downRate))}<div class="muted">↑ ${esc(bps(s.upRate))}</div></td>
+        <td class="num">↓ ${esc(fmtBytes(s.txBytes))}<div class="muted">↑ ${esc(fmtBytes(s.rxBytes))}</div></td>
+        <td class="num">${esc(fmtDuration(s.sessionDuration))}</td></tr>`;
+    };
+    const fchip = (v, label, count) => `<button class="vchip clear${f === v ? " on" : ""}" style="--c:var(--primary-color)" data-cfilter="${v}">${label} <span class="muted">${count}</span></button>`;
+    return `<div class="connview"><div class="connbar">${fchip("all", "All", all.length)}${fchip("wireless", "Wireless", all.length)}${fchip("poor", "Poor", all.filter(poor).length)}
+        <input class="connsearch" type="search" placeholder="Search name, address, AP, SSID" value="${esc(this._conQ || "")}"></div>
+      <table class="iptable conntable"><thead><tr>${th("name", "Device")}${th("via", "Via")}${th("quality", "Quality")}${th("signal", "Signal", " num")}${th("speed", "Link speed", " num")}${th("now", "Now", " num")}${th("total", "This session", " num")}${th("time", "Connected", " num")}</tr></thead>
+      <tbody>${shown.map(row).join("")}</tbody></table>
+      <div class="muted connnote">Wired links come next. Click a row to show the device on the map.</div></div>`;
   }
 
   _setTab(tab) {
@@ -3720,6 +3952,32 @@ class OvCirrusNetworkMap extends HTMLElement {
         this._toggleAlert(tr.dataset.alert);
       })
     );
+    root.querySelectorAll("[data-hmetric]").forEach((b) =>
+      b.addEventListener("click", () => { this._histMetric = b.dataset.hmetric; this._render(); })
+    );
+    root.querySelectorAll("[data-hhours]").forEach((b) =>
+      b.addEventListener("click", () => { this._histHours = Number(b.dataset.hhours); this._render(); })
+    );
+    root.querySelectorAll("[data-cfilter]").forEach((b) =>
+      b.addEventListener("click", () => { this._conFilter = b.dataset.cfilter; this._render(); })
+    );
+    root.querySelectorAll("th[data-csort]").forEach((th) =>
+      th.addEventListener("click", () => {
+        const k = th.dataset.csort, cur = this._conSort || { key: "quality", dir: 1 };
+        this._conSort = { key: k, dir: cur.key === k ? -cur.dir : 1 };
+        this._render();
+      })
+    );
+    const connSearch = root.querySelector(".connsearch");
+    const applyConnSearch = () => {
+      const q = (this._conQ || "").trim().toLowerCase();
+      root.querySelectorAll("tr.connrow").forEach((tr) => (tr.hidden = !!q && !tr.dataset.q.includes(q)));
+    };
+    connSearch?.addEventListener("input", () => { this._conQ = connSearch.value; applyConnSearch(); });
+    applyConnSearch();
+    root.querySelectorAll("tr.connrow[data-cmac]").forEach((tr) =>
+      tr.addEventListener("click", () => tr.dataset.cmac && this._goto(tr.dataset.cmac))
+    );
     root.querySelectorAll("[data-ack]").forEach((b) =>
       b.addEventListener("click", () => this._ackAlerts([b.dataset.ack]))
     );
@@ -3929,6 +4187,46 @@ const STYLE = `
   .fandot { fill:var(--secondary-text-color); }
   .edge.hl { stroke:var(--c) !important; stroke-width:3.2 !important; opacity:1 !important; }
   .edge.dim { opacity:.15 !important; }
+  .conn { margin:4px 0 10px; }
+  .psec { font-weight:600; font-size:13px; margin:6px 0; }
+  .ctiles { display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; }
+  .ctile { border:1px solid var(--divider-color); border-radius:8px; padding:5px 8px; display:flex; flex-direction:column; gap:1px; min-width:0; }
+  .ctile span { font-size:10.5px; color:var(--secondary-text-color); }
+  .ctile b { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .ctile small { font-size:10.5px; color:var(--secondary-text-color); white-space:nowrap; }
+  .hchips { display:flex; gap:4px; align-items:center; margin:8px 0 4px; flex-wrap:wrap; }
+  .hchips .gap { flex:1; }
+  .hchart { width:100%; height:auto; display:block; }
+  .hchart text { font-size:9px; fill:var(--secondary-text-color); }
+  .hchart path { fill:none; stroke-width:1.6; }
+  .hchart .hax { stroke:var(--divider-color); }
+  .hl-dn { stroke:var(--primary-color); background:var(--primary-color); }
+  .hl-up { stroke:#e5a50a; background:#e5a50a; }
+  .hl-nf { stroke:var(--secondary-text-color); background:var(--secondary-text-color); stroke-dasharray:3 3; }
+  .hkey { display:flex; gap:12px; font-size:11px; color:var(--secondary-text-color); }
+  .hkey .key { display:inline-block; width:10px; height:3px; margin-right:4px; vertical-align:middle; }
+  .hempty { padding:14px 0; font-size:12px; }
+  .connview { padding:10px 12px; }
+  .connbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+  .connsearch { margin-left:auto; min-width:220px; padding:4px 8px; border:1px solid var(--divider-color); border-radius:6px; background:transparent; color:inherit; }
+  .conntable th.sortable { cursor:pointer; user-select:none; white-space:nowrap; }
+  .conntable th.sorted { color:var(--primary-color); }
+  .conntable tr.connrow { cursor:pointer; }
+  .conntable tr.connrow:hover { background:color-mix(in srgb, var(--primary-color) 7%, transparent); }
+  .conntable td .muted { font-size:11px; }
+  .connnote { margin-top:8px; font-size:11.5px; }
+  path.hit { fill:none; stroke:transparent; stroke-width:14; pointer-events:stroke; cursor:pointer; }
+  path.hit.on { stroke:var(--primary-color); stroke-opacity:.35; stroke-width:5; }
+  .lhover { position:absolute; z-index:6; min-width:250px; max-width:340px; padding:10px 12px; border-radius:10px; pointer-events:none;
+    background:var(--card-background-color,#fff); border:1px solid var(--divider-color); box-shadow:0 6px 24px rgba(0,0,0,.18); font-size:12.5px; }
+  .lhhead { display:flex; align-items:center; gap:8px; }
+  .lhsub { color:var(--secondary-text-color); font-size:11.5px; margin:3px 0 6px; }
+  .lhover table td { padding:2px 0; white-space:nowrap; }
+  .lhover table td:first-child { color:var(--secondary-text-color); padding-right:12px; }
+  .qbadge { font-size:10.5px; font-weight:700; padding:1px 7px; border-radius:9px; white-space:nowrap; }
+  .qbadge.good { background:color-mix(in srgb, var(--success-color,#43a047) 18%, transparent); color:var(--success-color,#43a047); }
+  .qbadge.warn { background:color-mix(in srgb, var(--warning-color,#ffa600) 22%, transparent); color:var(--warning-color,#c77700); }
+  .qbadge.bad { background:color-mix(in srgb, var(--error-color,#db4437) 18%, transparent); color:var(--error-color,#db4437); }
   .node.dim { opacity:.3; }
   .node.vmatch .ring { box-shadow:0 0 0 3px color-mix(in srgb, var(--primary-color) 35%, transparent); }
   .vlans { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:8px 16px; border-bottom:1px solid var(--divider-color); }

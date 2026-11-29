@@ -126,6 +126,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_register_preview)
     websocket_api.async_register_command(hass, ws_register_ping)
     websocket_api.async_register_command(hass, ws_alert_details)
+    websocket_api.async_register_command(hass, ws_client_history)
     websocket_api.async_register_command(hass, ws_unp_design_options)
     websocket_api.async_register_command(hass, ws_unp_design_preview)
     websocket_api.async_register_command(hass, ws_service_search)
@@ -747,6 +748,27 @@ async def ws_alert_details(hass: HomeAssistant, connection: websocket_api.Active
         return
     try:
         connection.send_result(msg["id"], await coordinator.async_alert_details(msg["alert_id"]))
+    except ValueError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ovcirrus/client_history",
+        vol.Required("entry_id"): str,
+        vol.Required("mac"): str,
+        vol.Required("hours"): vol.All(int, vol.Range(min=1, max=168)),
+    }
+)
+@websocket_api.async_response
+async def ws_client_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """A wireless client's signal, link speed and traffic history (read-only)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    try:
+        connection.send_result(msg["id"], await coordinator.async_client_history(msg["mac"], msg["hours"]))
     except ValueError as err:
         connection.send_error(msg["id"], "not_found", str(err))
 

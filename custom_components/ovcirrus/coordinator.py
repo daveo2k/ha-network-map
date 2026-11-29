@@ -1184,6 +1184,14 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 out["errors"]["client_history"] = str(err)
         return out
 
+    async def async_client_history(self, mac: str, hours: int) -> dict:
+        """A wireless client's signal, link speed and traffic history from Cirrus, for the card's details panel.
+        Read-only; asked for when the panel's graph is shown."""
+        sta = (norm_mac(mac) or mac or "").upper()
+        if not sta:
+            raise ValueError("No MAC address for that client.")
+        return {"hours": hours, **await self.client.get_client_history(self.org_id, sta, hours)}
+
     async def async_acknowledge_alerts(
         self, ids: list[str] | None = None, alert_type: str | None = None, client_mac: str | None = None
     ) -> int:

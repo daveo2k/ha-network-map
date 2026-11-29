@@ -162,6 +162,28 @@ class CirrusClient:
         data = await self._get(f"/ov/v1/organizations/{org_id}/alerts/definitions", optional=True)
         return data if isinstance(data, list) else []
 
+    async def get_client_history(self, org_id: str, sta_mac: str, hours: int) -> dict[str, list[dict]]:
+        """One wireless client's 5-minute history over the last few hours: RSSI and noise floor, PHY rates
+        (actual and negotiated, kb/s) and traffic per interval (bytes). Read-only. A series Cirrus cannot
+        give comes back empty."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S+00:00")  # noqa: E731
+        q = {"staMac": sta_mac, "startDate": iso(now - timedelta(hours=hours)), "endDate": iso(now)}
+        base = f"/ov/v1/organizations/{org_id}/wlan-analytics/client-analytics"
+        out: dict[str, list[dict]] = {}
+        for key, path, extra in (
+            ("signal", f"{base}/wireless/rssi-evolution", {}),
+            ("phy", f"{base}/wireless/phy-rate-evolution", {}),
+            ("traffic", f"{base}/wireless/throughput-evolution", {"mode": "wireless"}),
+        ):
+            try:
+                data = await self._get(path, {**q, **extra}, optional=True)
+            except CirrusError:
+                data = None
+            series = data.get("series") if isinstance(data, dict) else None
+            out[key] = series if isinstance(series, list) else []
+        return out
+
     async def get_client_alerts(self, org_id: str, sta_mac: str, days: int = 30) -> tuple[list[dict], int | None]:
         """Alerts Cirrus has recorded for one client MAC over the last few days, newest first (the first 100),
         and how many there are in all. Read-only. Cirrus sorts newest first itself; passing `sort` makes it
