@@ -277,7 +277,7 @@ const LINK_GRAPHS_KEY = "ovcirrus-link-graphs";
 // clients, each column stacked top to bottom). Remembered per browser; the card's `layout` option is the default.
 const LAYOUT_KEY = "ovcirrus-layout";
 const COL_GAP = 150; // space between columns: room for the curves and their VLAN lines
-const VLAN_LINE_GAP = 4; // spacing between the parallel per-VLAN lines of one link
+const VLAN_LINE_GAP = 6; // spacing between the parallel per-VLAN lines of one link (closer reads as a shimmer)
 const SPARK_W = 44, SPARK_H = 12;
 // Chart ranges: key, button label, seconds, x-axis tick step. Which buttons show is set in the View menu;
 // ranges longer than the history the integration keeps are left out.
@@ -1324,7 +1324,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     // into space nothing else uses) without reaching up into what was placed before.
     const place = (n, top, floor) => {
       n._x = colX[n._depth];
-      n._y = top + this._colLabelRows(n) * LABEL_ROW;
+      n._y = Math.round(top + this._colLabelRows(n) * LABEL_ROW); // whole pixels keep icons and text sharp
       if (CLIENT_KINDS.has(n.kind)) n._rw = colW[n._depth]; // clients in a column share one width
       out.nodes.push(n);
       let bottom = n._y + (n._ch || CHIP_H);
@@ -1417,7 +1417,8 @@ class OvCirrusNetworkMap extends HTMLElement {
         const on = sv !== null && String(v.id) === String(sv);
         const cls = ["edge", "member", e.status === "down" || v.m?.status === "down" ? "down" : "", v.tagged || e.dashed ? "dashed" : "", on ? "hl" : "", sv !== null && !on ? "dim" : ""].join(" ");
         const name = VLAN_NAMES[v.id] ? ` ${VLAN_NAMES[v.id]}` : "";
-        return `<path class="${cls}" style="--c:${vlanColor(v.id)}" d="${curve(k)}"><title>VLAN ${esc(v.id)}${esc(name)} (${v.tagged ? "tagged" : "untagged"})</title></path>`;
+        // Each line starts its dashes at a different point, so the dashes of a bundle never line up in stripes.
+        return `<path class="${cls}" style="--c:${vlanColor(v.id)};stroke-dashoffset:${(i * 3) % 10}" d="${curve(k)}"><title>VLAN ${esc(v.id)}${esc(name)} (${v.tagged ? "tagged" : "untagged"})</title></path>`;
       })
       .join("");
   }
@@ -3859,7 +3860,8 @@ const STYLE = `
   button.vc.more:hover { border-color:var(--primary-color); color:var(--primary-color); }
   button.vc.more:focus-visible { outline:2px solid var(--primary-color); outline-offset:1px; }
   .elabel.open { z-index:3; }
-  .edge.member { stroke:var(--c); opacity:.85; stroke-width:1.6; }
+  .edge.member { stroke:var(--c); opacity:.85; stroke-width:1.4; }
+  .edge.member.dashed { stroke-dasharray:6 4; }
   .edge.hl { stroke:var(--c) !important; stroke-width:3.2 !important; opacity:1 !important; }
   .edge.dim { opacity:.15 !important; }
   .node.dim { opacity:.3; }
