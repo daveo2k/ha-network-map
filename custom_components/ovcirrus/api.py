@@ -259,6 +259,23 @@ class CirrusClient:
         )
         return (data or {}).get("ports") or [] if isinstance(data, dict) else []
 
+    async def get_interfaces(self, org_id: str, serials: list[str]) -> list[dict]:
+        """Every port of these switches with its counters (octets, errors, discards), speed, MTU and state.
+        Read-only. A 403 (no LAN analytics access) raises CirrusForbiddenError."""
+        out: list[dict] = []
+        offset = 0
+        while True:
+            data = await self._get(
+                f"/ov/v1/organizations/{org_id}/lan-analytics/switch/interface-list",
+                {"scope": "switch_sn", "serials[]": serials, "filters": "{}", "sort": "[]", "limit": 500, "offset": offset},
+                optional=True,
+            )
+            rows = data if isinstance(data, list) else (data or {}).get("data") or [] if isinstance(data, dict) else []
+            out.extend(r for r in rows if isinstance(r, dict))
+            if len(rows) < 500 or offset > 5000:
+                return out
+            offset += 500
+
     async def get_port_vlans(self, org_id: str, serial: str) -> list[dict]:
         # The server requires serialNumber although the spec documents serials[]; send both.
         return (

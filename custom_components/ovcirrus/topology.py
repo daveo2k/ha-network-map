@@ -148,6 +148,7 @@ class MapExtras:
     entry_id: str | None = None
     unifi_ips: dict[str, str] = field(default_factory=dict)  # MAC -> IP from the gateway
     port_vlans: dict[str, dict] = field(default_factory=dict)  # switch serial -> port -> {"untagged","tagged"}
+    port_stats: dict[str, dict] = field(default_factory=dict)  # switch serial -> port -> counters and rates
     vlans: dict[str, dict] = field(default_factory=dict)  # VLAN id -> {"name", "up"}
     radios: dict[str, list] = field(default_factory=dict)  # AP MAC -> radio dicts from rf-details
     rf_profiles: dict[str, str] = field(default_factory=dict)  # AP MAC -> RF profile name
@@ -416,6 +417,15 @@ def build_site_map(
         table = extras.port_vlans.get(key_to_serial.get(sw_key, ""), {}) if extras else {}
         return table.get(port) or (table.get(f"0/{lag}") if lag is not None else None)
 
+    def port_stat(sw_key: str, port: str, lag: Any = None) -> dict | None:
+        """The switch's counters for one of its ports (with rates since the last poll), for the card's link stats.
+        rx = into the switch port, tx = out of it (towards whatever is plugged in)."""
+        table = extras.port_stats.get(key_to_serial.get(sw_key, ""), {}) if extras else {}
+        st = table.get(port) or (table.get(f"0/{lag}") if lag is not None else None)
+        if not st:
+            return None
+        return {"switch": (nodes.get(sw_key) or {}).get("name"), "port": port, **st}
+
     # LLDP neighbour info keyed by chassis MAC (or raw chassis id when it is a name).
     lldp_info: dict[str, dict] = {}
     for entries in lldp_by_serial.values():
@@ -606,6 +616,7 @@ def build_site_map(
                     "untagged": (v or {}).get("untagged", []),
                     "tagged": (v or {}).get("tagged", []),
                     "lag": m["lag"],
+                    "stats": port_stat(sw_side, m["a_port"], m["lag"]),
                     # the gateway's end of this cable, with live traffic (UniFi): rx = into the gateway
                     "peer": {k: peer.get(k) for k in ("ifname", "name", "up", "speed", "rx", "tx")} if peer else None,
                 })
@@ -719,6 +730,7 @@ def build_site_map(
                 {
                     "id": f"wired-{entry.mac}",
                     "kind": "wired",
+                    "port_stats": port_stat(sw_key, entry.port),
                     "name": name,
                     "subtitle": " · ".join(x for x in (ip if name != ip else None, f"port {entry.port}", f"VLAN {entry.vlan}" if entry.vlan else None) if x),
                     "icon": ident.get("icon") if ident.get("type") not in (None, "unknown") else "mdi:ethernet",

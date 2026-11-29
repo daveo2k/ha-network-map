@@ -147,6 +147,9 @@ class CirrusData:
     lldp: dict[str, list] = field(default_factory=dict)  # switch serial -> lldp entries
     ports: dict[str, list] = field(default_factory=dict)  # switch serial -> port status
     port_vlans: dict[str, dict] = field(default_factory=dict)  # serial -> port -> {"untagged", "tagged"}
+    # serial -> port name -> counters and the rates worked out since the previous poll (port_stats)
+    port_stats: dict[str, dict] = field(default_factory=dict)
+    port_stats_at: float = 0.0  # monotonic time of the counters in port_stats
     vlans: dict[str, dict] = field(default_factory=dict)  # VLAN id -> {"name", "up"}
     dns_names: dict[str, str] = field(default_factory=dict)  # ip -> PTR name
     radios: dict[str, list] = field(default_factory=dict)  # AP serial -> [radio dicts]
@@ -395,6 +398,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             data.port_vlans, data.vlans = prev.port_vlans, prev.vlans
             data.ip_interfaces, data.unps = prev.ip_interfaces, {k: dict(v) for k, v in prev.unps.items()}
             data.iot = prev.iot
+        # Port counters every poll, so the link stats show current traffic.
+        await self._update_port_stats(data, prev, [s for s, d in data.devices.items() if d.get("deviceFamily") == "AOS"])
 
         for topo in data.topology.values():
             for node in topo.get("nodes") or []:
@@ -419,6 +424,47 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self._schedule_discovery(data)
         self._cache = data
         return data
+
+    async def _update_port_stats(self, data: CirrusData, prev: CirrusData, switches: list[str]) -> None:
+        """Switch port counters from Cirrus, with traffic (bytes/s) and new errors/discards since the last poll.
+        Counters are taken as cumulative; a counter that went backwards (switch reboot) gives no rate."""
+        if not switches:
+            return
+        try:
+            rows = await self.client.get_interfaces(self.org_id, switches)
+        except CirrusError as err:  # optional extra: never a reason to fail the refresh
+            _LOGGER.debug("Interface list failed: %s", err)
+            data.port_stats, data.port_stats_at = prev.port_stats, prev.port_stats_at
+            return
+        now = time.monotonic()
+        dt = now - prev.port_stats_at if prev.port_stats_at else 0
+        known = set(switches)
+        for r in rows:
+            serial = r.get("vcSerialNumber") or r.get("serialNumber") or (switches[0] if len(switches) == 1 else None)
+            name = r.get("ifName")
+            if serial not in known or not name:
+                continue
+            cur = {k: r.get(k) for k in (
+                "ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", "ifInOctets", "ifOutOctets",
+                "ifInErrors", "ifOutErrors", "ifInDiscards", "ifOutDiscards")}
+            old = (prev.port_stats.get(serial) or {}).get(name) or {}
+
+            def delta(k: str) -> float | None:
+                try:
+                    d = float(cur[k]) - float(old[k])
+                except (KeyError, TypeError, ValueError):
+                    return None
+                return d if d >= 0 else None
+
+            if dt > 5:
+                for k, out in (("ifInOctets", "rx"), ("ifOutOctets", "tx")):
+                    d = delta(k)
+                    cur[out] = round(d / dt) if d is not None else None
+                errs = [delta(k) for k in ("ifInErrors", "ifOutErrors", "ifInDiscards", "ifOutDiscards")]
+                cur["new_errors"] = int(sum(e for e in errs if e is not None)) if any(e is not None for e in errs) else None
+                cur["interval"] = round(dt)
+            data.port_stats.setdefault(serial, {})[name] = cur
+        data.port_stats_at = now
 
     async def _update_topology(self, data: CirrusData, prev: CirrusData) -> None:
         switches = [s for s, d in data.devices.items() if d.get("deviceFamily") == "AOS"]
@@ -754,6 +800,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             gateway=(data.unifi.get("gateway") or None),
             port_layouts=layouts,
             port_vlans=data.port_vlans,
+            port_stats=data.port_stats,
             vlans=data.vlans,
             radios={norm_mac(data.devices[s].get("macAddress")): r for s, r in data.radios.items()},
             rf_profiles={norm_mac(data.devices[s].get("macAddress")): p for s, p in data.rf_profiles.items()},

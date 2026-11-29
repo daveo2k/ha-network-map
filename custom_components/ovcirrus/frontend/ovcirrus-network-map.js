@@ -248,7 +248,7 @@ const phyMbps = (v) => {
   const x = num(v);
   return x === null ? null : x >= 10000 ? x / 1000 : x;
 };
-const fmtMbps = (m) => (m === null ? "–" : m >= 1000 ? `${(m / 1000).toFixed(2)} Gb/s` : `${m >= 100 ? Math.round(m) : m.toFixed(1)} Mb/s`);
+const fmtMbps = (m) => (m === null ? "–" : m >= 1000 ? `${Number((m / 1000).toFixed(2))} Gb/s` : `${m >= 100 ? Math.round(m) : m.toFixed(1)} Mb/s`);
 function fmtBytes(b) {
   const x = num(b);
   if (x === null) return "–";
@@ -284,8 +284,43 @@ function wifiInfo(n) {
     ["This session", `↓ ${fmtBytes(s.txBytes)}  ↑ ${fmtBytes(s.rxBytes)}`],
     ["Connected", `${fmtDuration(s.sessionDuration)}${num(s.rxError) ? ` · ${s.rxError} errors` : ""}`],
   ];
-  return { q, sub, rows, rssi: num(s.rssi), snr: num(s.signal), down: tx, up: rx, total: (num(s.txBytes) || 0) + (num(s.rxBytes) || 0), s };
+  const per = (v) => (num(v) === null ? null : num(v) / 8);
+  return {
+    kind: "wireless", q, sub, rows, s, via: s.ap || "AP", viaSub: [s.band, s.ssid].filter(Boolean).join(" · "),
+    rssi: num(s.rssi), snr: num(s.signal), down: tx, up: rx, nowDown: per(s.downRate), nowUp: per(s.upRate),
+    totDown: num(s.txBytes), totUp: num(s.rxBytes), total: (num(s.txBytes) || 0) + (num(s.rxBytes) || 0),
+    secs: num(s.sessionDuration), errors: num(s.rxError),
+  };
 }
+// The same for a cable: the switch's counters for the port it is plugged into (node.port_stats for a wired
+// client, link.links[].stats for a device). Directions are the device's: down = out of the switch port (tx).
+function wiredInfo(n) {
+  const st = n?.port_stats || (n?.link?.links || []).map((m) => m.stats).find(Boolean);
+  if (!st) return null;
+  const sp = num(st.ifSpeed);
+  const mbps = sp === null || sp === 0 ? null : sp >= 1e5 ? sp / 1e6 : sp; // bits/s or Mb/s
+  const down = String(st.ifOperStatus || "").toLowerCase() === "down";
+  const errs = num(st.new_errors);
+  const q = down ? { label: "Down", cls: "bad" } : errs ? { label: "Errors", cls: "warn" } : { label: "Good", cls: "good" };
+  const totalErr = ["ifInErrors", "ifOutErrors"].reduce((a, k) => a + (num(st[k]) || 0), 0);
+  const totalDisc = ["ifInDiscards", "ifOutDiscards"].reduce((a, k) => a + (num(st[k]) || 0), 0);
+  const rate = (v) => (num(v) === null ? "–" : fmtRate(num(v)));
+  const via = [st.switch, st.port].filter(Boolean).join(" ");
+  const sub = [via && `port ${via}`, mbps && fmtMbps(mbps), num(st.ifMtu) && `MTU ${st.ifMtu}`].filter(Boolean).join(" · ");
+  const rows = [
+    ["Link speed", mbps ? fmtMbps(mbps) : "–"],
+    ["Traffic now", `↓ ${rate(st.tx)}  ↑ ${rate(st.rx)}`],
+    ["Since counters reset", `↓ ${fmtBytes(st.ifOutOctets)}  ↑ ${fmtBytes(st.ifInOctets)}`],
+    ["Errors", `${totalErr} errors · ${totalDisc} discards${errs ? ` (${errs} new)` : ""}`],
+  ];
+  return {
+    kind: "wired", q, sub, rows, s: st, via: st.switch || "Switch", viaSub: st.port ? `port ${st.port}` : "",
+    rssi: null, snr: null, down: mbps, up: mbps, nowDown: num(st.tx), nowUp: num(st.rx),
+    totDown: num(st.ifOutOctets), totUp: num(st.ifInOctets), total: (num(st.ifOutOctets) || 0) + (num(st.ifInOctets) || 0),
+    secs: null, errors: totalErr, discards: totalDisc, newErrors: errs,
+  };
+}
+const linkInfo = (n) => wifiInfo(n) || wiredInfo(n);
 // A small line chart of one client's Cirrus history (5-minute points). metric: signal | phy | traffic.
 function histChart(h, metric) {
   const t = (p) => Date.parse(p.time);
@@ -1527,7 +1562,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     const dots = (this._fanDots ||= new Set());
     const dot = fan && !dots.has(f.id) ? (dots.add(f.id), `<circle class="fandot" cx="${r(x1)}" cy="${r(y1)}" r="3.5"/>`) : "";
     // A client with link stats gets a wide invisible line over its own, which shows the hover card.
-    const hit = t.stats ? `<path class="hit" data-hc="${esc(t.id)}" d="${curve(0)}"/>` : "";
+    const hit = linkInfo(t) ? `<path class="hit" data-hc="${esc(t.id)}" d="${curve(0)}"/>` : "";
     if (!vlans.length) return `<path class="${lineCls(e.status, members[0])}" d="${curve(0)}"/>${dot}${hit}`;
     const n = vlans.length;
     return vlans
@@ -2156,11 +2191,11 @@ class OvCirrusNetworkMap extends HTMLElement {
       vp.querySelectorAll("path.hit").forEach((h) => {
         const show = (ev) => {
           const n = this._index?.get(h.dataset.hc);
-          const w = wifiInfo(n);
+          const w = linkInfo(n);
           if (!w) return;
           if (card.hidden || card.dataset.for !== n.id) {
             card.dataset.for = n.id;
-            card.innerHTML = `<div class="lhhead">${qBadge(w.q)}<b>${esc(n.name)} ↔ ${esc(w.s.ap || "AP")}</b></div>
+            card.innerHTML = `<div class="lhhead">${qBadge(w.q)}<b>${esc(n.name)} ↔ ${esc(w.via)}</b></div>
               ${w.sub ? `<div class="lhsub">${esc(w.sub)}</div>` : ""}
               <table>${w.rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>`;
             card.hidden = false;
@@ -2294,8 +2329,22 @@ class OvCirrusNetworkMap extends HTMLElement {
 
   // ---------- link stats: the details panel's Connection section ----------
   _connBlock(n, site) {
-    const w = wifiInfo(n);
+    const w = linkInfo(n);
     if (!w) return "";
+    if (w.kind === "wired") {
+      const t = (label, value, extra = "") => `<div class="ctile"><span>${esc(label)}</span><b>${value}</b>${extra}</div>`;
+      const st = w.s;
+      return `<div class="conn"><div class="psec">Connection${w.sub ? `<span class="muted"> · ${esc(w.sub)}</span>` : ""}</div>
+        <div class="ctiles">${[
+          t("Quality", qBadge(w.q)),
+          t("Link speed", esc(fmtMbps(w.down))),
+          t("Traffic now", `↓ ${esc(w.nowDown === null ? "–" : fmtRate(w.nowDown))}`, `<small>↑ ${esc(w.nowUp === null ? "–" : fmtRate(w.nowUp))}</small>`),
+          t("Since counters reset", esc(fmtBytes(w.total)), `<small>↓ ${esc(fmtBytes(w.totDown))} ↑ ${esc(fmtBytes(w.totUp))}</small>`),
+          t("Errors", esc(String(w.errors)), `<small>${esc(w.discards)} discards${w.newErrors ? ` · ${esc(w.newErrors)} new` : ""}</small>`),
+          t("Port", esc(st.port || "–"), `<small>${esc([st.switch, num(st.ifMtu) && `MTU ${st.ifMtu}`].filter(Boolean).join(" · "))}</small>`),
+        ].join("")}</div>
+        <div class="muted hempty">Traffic is worked out from the switch's counters between polls${st.interval ? ` (every ${esc(st.interval)} s)` : ""}. ↓ is out of the switch port.</div></div>`;
+    }
     const metric = this._histMetric || "signal";
     const hours = this._histHours || 1;
     const key = `${n.mac}|${hours}`;
@@ -2338,7 +2387,7 @@ class OvCirrusNetworkMap extends HTMLElement {
   _connRows(site) {
     const rows = [];
     const walk = (n) => {
-      const w = wifiInfo(n);
+      const w = n.kind !== "internet" && linkInfo(n);
       if (w) rows.push({ n, w });
       for (const g of n.groups || []) for (const c of g.children || []) walk(c);
     };
@@ -2348,44 +2397,48 @@ class OvCirrusNetworkMap extends HTMLElement {
 
   _connView(site) {
     const all = this._connRows(site);
-    if (!all.length) return `<div class="empty">No wireless clients with link stats from Cirrus yet.</div>`;
+    if (!all.length) return `<div class="empty">No links with stats from Cirrus yet.</div>`;
     const f = this._conFilter || "all";
     const poor = (r) => r.w.q && r.w.q.cls !== "good";
-    const shown = all.filter((r) => f === "all" || f === "wireless" || (f === "poor" && poor(r)));
+    const shown = all.filter((r) => f === "all" || (f === "poor" ? poor(r) : r.w.kind === f));
     const { key = "quality", dir = 1 } = this._conSort || {};
     const qRank = (r) => (r.w.q ? { bad: 0, warn: 1, good: 2 }[r.w.q.cls] : 3);
     const val = {
       name: (r) => String(r.n.name || "").toLowerCase(),
-      via: (r) => String(r.w.s.ap || "").toLowerCase(),
+      via: (r) => `${r.w.via} ${r.w.viaSub}`.toLowerCase(),
       quality: (r) => qRank(r) * 1000 + (r.w.rssi ?? 0),
-      signal: (r) => r.w.rssi ?? -999,
+      signal: (r) => r.w.rssi ?? (r.w.kind === "wired" ? 1 : -999),
       speed: (r) => r.w.down ?? -1,
-      now: (r) => num(r.w.s.downRate) ?? -1,
+      now: (r) => r.w.nowDown ?? -1,
       total: (r) => r.w.total,
-      time: (r) => num(r.w.s.sessionDuration) ?? -1,
+      time: (r) => r.w.secs ?? -1,
     }[key] || ((r) => 0);
     shown.sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * dir);
     const th = (k, label, cls = "") =>
       `<th class="sortable${cls}${k === key ? " sorted" : ""}" data-csort="${k}">${label}${k === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`;
-    const bps = (v) => (num(v) === null ? "–" : fmtRate(num(v) / 8));
+    const rate = (v) => (v === null ? "–" : fmtRate(v));
     const row = ({ n, w }) => {
-      const s = w.s;
-      return `<tr class="connrow" data-cmac="${esc(n.mac || "")}" data-q="${esc(`${n.name} ${n.ip || ""} ${s.ap || ""} ${s.ssid || ""}`.toLowerCase())}">
+      const sig = w.kind === "wireless"
+        ? `${w.rssi ?? "–"} dBm<div class="muted">${w.snr !== null ? `SNR ${w.snr} dB` : ""}</div>`
+        : `Wired<div class="muted">${w.errors ? `${w.errors} errors` : "no errors"}</div>`;
+      const speed = w.kind === "wireless" ? `↓ ${esc(fmtMbps(w.down))}<div class="muted">↑ ${esc(fmtMbps(w.up))}</div>` : esc(fmtMbps(w.down));
+      return `<tr class="connrow" data-cid="${esc(n.id)}" data-cmac="${esc(n.mac || "")}" data-q="${esc(`${n.name} ${n.ip || ""} ${w.via} ${w.viaSub}`.toLowerCase())}">
         <td><b>${esc(n.name)}</b><div class="muted">${esc(n.ip || "")}</div></td>
-        <td>${esc(s.ap || "–")}<div class="muted">${esc([s.band, s.ssid].filter(Boolean).join(" · "))}</div></td>
+        <td>${esc(w.via)}<div class="muted">${esc(w.viaSub)}</div></td>
         <td>${qBadge(w.q)}</td>
-        <td class="num">${w.rssi ?? "–"} dBm<div class="muted">${w.snr !== null ? `SNR ${w.snr} dB` : ""}</div></td>
-        <td class="num">↓ ${esc(fmtMbps(w.down))}<div class="muted">↑ ${esc(fmtMbps(w.up))}</div></td>
-        <td class="num">↓ ${esc(bps(s.downRate))}<div class="muted">↑ ${esc(bps(s.upRate))}</div></td>
-        <td class="num">↓ ${esc(fmtBytes(s.txBytes))}<div class="muted">↑ ${esc(fmtBytes(s.rxBytes))}</div></td>
-        <td class="num">${esc(fmtDuration(s.sessionDuration))}</td></tr>`;
+        <td class="num">${sig}</td>
+        <td class="num">${speed}</td>
+        <td class="num">↓ ${esc(rate(w.nowDown))}<div class="muted">↑ ${esc(rate(w.nowUp))}</div></td>
+        <td class="num">↓ ${esc(fmtBytes(w.totDown))}<div class="muted">↑ ${esc(fmtBytes(w.totUp))}</div></td>
+        <td class="num">${w.secs === null ? "–" : esc(fmtDuration(w.secs))}</td></tr>`;
     };
     const fchip = (v, label, count) => `<button class="vchip clear${f === v ? " on" : ""}" style="--c:var(--primary-color)" data-cfilter="${v}">${label} <span class="muted">${count}</span></button>`;
-    return `<div class="connview"><div class="connbar">${fchip("all", "All", all.length)}${fchip("wireless", "Wireless", all.length)}${fchip("poor", "Poor", all.filter(poor).length)}
-        <input class="connsearch" type="search" placeholder="Search name, address, AP, SSID" value="${esc(this._conQ || "")}"></div>
-      <table class="iptable conntable"><thead><tr>${th("name", "Device")}${th("via", "Via")}${th("quality", "Quality")}${th("signal", "Signal", " num")}${th("speed", "Link speed", " num")}${th("now", "Now", " num")}${th("total", "This session", " num")}${th("time", "Connected", " num")}</tr></thead>
+    const count = (k) => all.filter((r) => r.w.kind === k).length;
+    return `<div class="connview"><div class="connbar">${fchip("all", "All", all.length)}${fchip("wireless", "Wireless", count("wireless"))}${fchip("wired", "Wired", count("wired"))}${fchip("poor", "Poor", all.filter(poor).length)}
+        <input class="connsearch" type="search" placeholder="Search name, address, AP, switch, port" value="${esc(this._conQ || "")}"></div>
+      <table class="iptable conntable"><thead><tr>${th("name", "Device")}${th("via", "Via")}${th("quality", "Quality")}${th("signal", "Signal", " num")}${th("speed", "Link speed", " num")}${th("now", "Now", " num")}${th("total", "Total", " num")}${th("time", "Connected", " num")}</tr></thead>
       <tbody>${shown.map(row).join("")}</tbody></table>
-      <div class="muted connnote">Wired links come next. Click a row to show the device on the map.</div></div>`;
+      <div class="muted connnote">Wireless totals are this session; wired totals are since the switch's counters last reset. Click a row to show the device on the map.</div></div>`;
   }
 
   _setTab(tab) {
@@ -3976,7 +4029,12 @@ class OvCirrusNetworkMap extends HTMLElement {
     connSearch?.addEventListener("input", () => { this._conQ = connSearch.value; applyConnSearch(); });
     applyConnSearch();
     root.querySelectorAll("tr.connrow[data-cmac]").forEach((tr) =>
-      tr.addEventListener("click", () => tr.dataset.cmac && this._goto(tr.dataset.cmac))
+      tr.addEventListener("click", () => {
+        if (tr.dataset.cmac && this._macOnMap(tr.dataset.cmac)) return this._goto(tr.dataset.cmac);
+        this._setTab("map");
+        this._selected = tr.dataset.cid;
+        this._render();
+      })
     );
     root.querySelectorAll("[data-ack]").forEach((b) =>
       b.addEventListener("click", () => this._ackAlerts([b.dataset.ack]))
