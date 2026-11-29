@@ -1274,6 +1274,15 @@ class OvCirrusNetworkMap extends HTMLElement {
     return r;
   }
 
+  // A copy of the tree holding only what is in the VLAN (the devices leading to it are kept). Internet and the
+  // gateway always stay.
+  _vlanPrune(n, id) {
+    const groups = n.groups
+      .map((g) => ({ ...g, children: g.children.filter((c) => this._inVlan(c, id)).map((c) => this._vlanPrune(c, id)) }))
+      .filter((g) => g.children.length);
+    return { ...n, groups };
+  }
+
   // The VLAN key: drawn under Internet (nothing else sits in the first column below it). Picking a VLAN shows
   // only what is in it; picking it again, or "Show all", brings everything back.
   _vlanKey(site, root) {
@@ -1553,10 +1562,20 @@ class OvCirrusNetworkMap extends HTMLElement {
         vkey = this._vlanKey(site, root);
         if (vkey) out.maxY = Math.max(out.maxY, vkey.bottom);
       } else {
-        this._measure(root);
+        // Picking a VLAN shows only what is in it, as in the vertical tree: the tree is laid out from a pruned
+        // copy, and each copy's position is handed back to its device so the rest of the card finds it.
+        this._vlanMemo = new Map();
+        const tree = VLAN_SELECTED === null ? root : this._vlanPrune(root, VLAN_SELECTED);
+        this._measure(tree);
         if (!this._drag) this._offsets = { ...(site.positions || {}), ...(this._localOffsets || {}) };
-        this._place(root, root._w / 2 + 20, 20, out);
+        this._place(tree, tree._w / 2 + 20, 20, out);
         this._finalize(out);
+        if (tree !== root)
+          for (const c of out.nodes) {
+            const orig = this._index.get(c.id);
+            if (orig && orig !== c) for (const k of Object.keys(c)) if (k[0] === "_" && k !== "_groups") orig[k] = c[k];
+          }
+        root._w = tree._w;
         W = Math.max(root._w + 40, out.maxX + 40);
       }
       H = out.maxY + 30;
@@ -3025,7 +3044,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       <div class="vrow"><span class="vlab">Layout<small>${
         this._layout === "columns" ? "left to right, one coloured line per VLAN on each link" : "top down; devices can be dragged"
       }</small></span>
-        <span class="vchips">${[["tree", "Tree"], ["columns", "Columns"]]
+        <span class="vchips">${[["tree", "Horizontal tree"], ["columns", "Vertical tree"]]
           .map(([k, l]) => `<button class="rchip${this._layout === k ? " on" : ""}" data-layoutmode="${k}" aria-pressed="${this._layout === k}">${l}</button>`)
           .join("")}</span></div>
       ${this._hasUnifi() ? `<div class="vsec">Bandwidth graphs</div>
