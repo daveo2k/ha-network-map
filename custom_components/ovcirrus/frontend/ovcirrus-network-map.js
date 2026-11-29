@@ -1387,10 +1387,12 @@ class OvCirrusNetworkMap extends HTMLElement {
   // ribbon at both ends and along it in the middle, on the side matching the direction of travel.
   _colEdge(e, labels, sv, lineCls) {
     const f = e.from, t = e.to;
-    // A device's links leave from evenly spaced points down its right side (in child order), so the ribbons to
-    // its children start apart instead of piling up in one point.
+    // Links to devices leave from evenly spaced points down the parent's right side (in child order), so their
+    // VLAN ribbons start apart. Links to clients are single lines, so they all fan out from one point level with
+    // the parent's centre, marked with a dot.
     const fh = f._ch || CHIP_H;
-    const x1 = f._x + (f._rw || f._cw), y1 = f._y + (e.slots > 1 ? (fh * (e.slot + 1)) / (e.slots + 1) : fh / 2);
+    const fan = CLIENT_KINDS.has(t.kind);
+    const x1 = f._x + (f._rw || f._cw), y1 = f._y + (!fan && e.slots > 1 ? (fh * (e.slot + 1)) / (e.slots + 1) : fh / 2);
     const x2 = t._x, y2 = t._y + (t._ch || CHIP_H) / 2;
     const mx = (x1 + x2) / 2;
     const dir = Math.sign(y2 - y1) || 0;
@@ -1417,7 +1419,10 @@ class OvCirrusNetworkMap extends HTMLElement {
     const vlans = this._colVlans(e);
     const curve = (k) =>
       `M${r(x1)},${r(y1 + k)} C${r(mx - dir * k)},${r(y1 + k)} ${r(mx - dir * k)},${r(y2 + k)} ${r(x2)},${r(y2 + k)}`;
-    if (!vlans.length) return `<path class="${lineCls(e.status, members[0])}" d="${curve(0)}"/>`;
+    // The fan's dot is drawn once per parent (with its first client line), on top of the lines.
+    const dots = (this._fanDots ||= new Set());
+    const dot = fan && !dots.has(f.id) ? (dots.add(f.id), `<circle class="fandot" cx="${r(x1)}" cy="${r(y1)}" r="3.5"/>`) : "";
+    if (!vlans.length) return `<path class="${lineCls(e.status, members[0])}" d="${curve(0)}"/>${dot}`;
     const n = vlans.length;
     return vlans
       .map((v, i) => {
@@ -1428,7 +1433,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         // Each line starts its dashes at a different point, so the dashes of a bundle never line up in stripes.
         return `<path class="${cls}" style="--c:${vlanColor(v.id)};stroke-dashoffset:${(i * 3) % 10}" d="${curve(k)}"><title>VLAN ${esc(v.id)}${esc(name)} (${v.tagged ? "tagged" : "untagged"})</title></path>`;
       })
-      .join("");
+      .join("") + dot;
   }
 
   // After placement: shift everything into view and resolve edge end points.
@@ -1541,6 +1546,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       if (cols) {
         // Left-to-right columns; saved drag positions belong to the tree layout and are not used here.
         this._vlanMemo = new Map(); // membership is worked out afresh from each update's data
+        this._fanDots = new Set();
         this._placeCols(root, out);
         this._finalize(out);
         W = out.maxX + 40;
@@ -3901,6 +3907,7 @@ const STYLE = `
   .elabel.open { z-index:3; }
   .edge.member { stroke:var(--c); opacity:.85; stroke-width:1.4; }
   .edge.member.dashed { stroke-dasharray:6 4; }
+  .fandot { fill:var(--secondary-text-color); }
   .edge.hl { stroke:var(--c) !important; stroke-width:3.2 !important; opacity:1 !important; }
   .edge.dim { opacity:.15 !important; }
   .node.dim { opacity:.3; }
