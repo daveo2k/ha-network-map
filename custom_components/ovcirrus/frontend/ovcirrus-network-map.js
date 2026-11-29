@@ -1292,9 +1292,9 @@ class OvCirrusNetworkMap extends HTMLElement {
       .join("");
     const clear = VLAN_SELECTED !== null ? `<button class="vchip vkrow clear" data-vlan="">Show all</button>` : "";
     const legend = `<div class="vklegend"><span><i class="solid"></i>untagged</span><span><i class="dash"></i>tagged</span></div>`;
-    const html = `<div class="vkey" style="left:${x}px;top:${y}px;width:${w}px"><div class="vkhead">VLANs</div>${rows}${clear}${legend}</div>`;
+    const html = `<div class="vkey" style="width:${w}px"><div class="vkhead">VLANs</div>${rows}${clear}${legend}</div>`;
     const h = 34 + rowH * (vlans.length + (clear ? 1 : 0)) + 26 + 20;
-    return { html, bottom: y + h };
+    return { html, x, y, bottom: y + h };
   }
 
   // Rows of link labels drawn above a device in the columns layout (one per physical link of a bundle).
@@ -1358,11 +1358,16 @@ class OvCirrusNetworkMap extends HTMLElement {
       });
       return bottom;
     };
-    // Leave room above the top row for two rows of link labels, so the first row of boxes lines up.
     // The top row (root and each first child) shares one centre line, set low enough for its tallest label stack.
     let mid = 0;
     for (let n = root; n; n = this._colKids(n)[0]?.c) mid = Math.max(mid, this._colLabelRows(n) * LABEL_ROW + (n._ch || CHIP_H) / 2);
     place(root, 20 + mid - (root._ch || CHIP_H) / 2, 20);
+    // Fit scales to the device columns only: opening an AP adds a client column that scrolls into view instead
+    // of shrinking the whole map. The width runs to the end of the last column holding a device, plus room for
+    // its toggle; the client columns beyond it scroll.
+    let dev = 0;
+    for (const n of out.nodes) if (!CLIENT_KINDS.has(n.kind)) dev = Math.max(dev, n._depth);
+    this._colFitW = colX[dev] + colW[dev] + 60;
   }
 
   // The VLANs a columns-layout link carries, each drawn as its own line: untagged first (solid), then tagged
@@ -1743,14 +1748,21 @@ class OvCirrusNetworkMap extends HTMLElement {
 
       const vpWidth = prevVp?.clientWidth || this.getBoundingClientRect().width || 800;
       // Fit leaves room for a scrollbar, so the one a tall map brings does not push it into side-scrolling.
-      const zoom = this._drag ? this._drag.zoom : this._zoom ?? Math.min(1, Math.max(0.35, (vpWidth - 24) / W));
+      const fitW = cols ? Math.min(W, this._colFitW || W) : W;
+      const zoom = this._drag ? this._drag.zoom : this._zoom ?? Math.min(1, Math.max(0.35, (vpWidth - 24) / fitW));
       this._fitZoom = zoom;
       this._lastZoom = zoom;
       body = `<div class="sizer" style="width:${W * zoom}px;height:${H * zoom}px">
           <div class="canvas${this._editLayout && this._snap ? " grid" : ""}" style="width:${W}px;height:${H}px;transform:scale(${zoom});--fs:${textFs(this._tp).toFixed(4)};--grid:${this._grid}px">
             ${groups}<svg width="${W}" height="${H}">${edges}</svg>
-            ${labels.map((l) => `<div class="elabel${l.dim ? " dim" : ""}${l.open ? " open" : ""}" data-gid="${esc(l.gid || "")}" style="left:${l.x}px;top:${l.y}px">${l.html}</div>`).join("")}${nodes}${vkey ? vkey.html : ""}
-          </div></div>`;
+            ${labels.map((l) => `<div class="elabel${l.dim ? " dim" : ""}${l.open ? " open" : ""}" data-gid="${esc(l.gid || "")}" style="left:${l.x}px;top:${l.y}px">${l.html}</div>`).join("")}${nodes}
+          </div></div>${
+            // The key floats over the map (outside the scaled canvas) so it can follow the visible left edge when
+            // the map is scrolled sideways; it keeps the map's scale.
+            vkey
+              ? `<div class="vkeyfloat" data-x="${vkey.x * zoom}" style="left:${vkey.x * zoom}px;top:${vkey.y * zoom}px;transform:scale(${zoom})">${vkey.html}</div>`
+              : ""
+          }`;
     }
 
     const s = site?.summary || {};
@@ -1990,6 +2002,19 @@ class OvCirrusNetworkMap extends HTMLElement {
       }
     }
     if (scroll && vp) [vp.scrollLeft, vp.scrollTop] = scroll;
+    // Columns: after opening a device, bring the new right-hand column into view (the left columns scroll off).
+    if (vp && this._scrollRight) {
+      this._scrollRight = false;
+      vp.scrollLeft = vp.scrollWidth;
+    }
+    // Keep the VLAN key inside the visible part of the map: it sits under Internet until that scrolls off, then
+    // rides along the left edge.
+    const vkf = vp && vp.querySelector(".vkeyfloat");
+    if (vkf) {
+      const place = () => (vkf.style.left = `${Math.max(+vkf.dataset.x, vp.scrollLeft + 12)}px`);
+      place();
+      vp.addEventListener("scroll", place, { passive: true });
+    }
     const panelEl = this.shadowRoot.querySelector(".panel");
     if (panelEl && panelScroll) panelEl.scrollTop = panelScroll;
     this._panelFor = this._selected;
@@ -3103,7 +3128,9 @@ class OvCirrusNetworkMap extends HTMLElement {
       b.addEventListener("click", (ev) => {
         ev.stopPropagation();
         const node = this._index.get(b.dataset.toggle);
-        this._collapsed.set(node.id, !this._isCollapsed(node));
+        const opening = this._isCollapsed(node);
+        this._collapsed.set(node.id, !opening);
+        if (opening && this._layout === "columns") this._scrollRight = true;
         this._render();
       })
     );
@@ -3881,7 +3908,8 @@ const STYLE = `
   .vchip.down { opacity:.55; }
   .vchip.clear { padding:3px 10px; }
   .vchip.static { cursor:default; }
-  .vkey { position:absolute; box-sizing:border-box; display:flex; flex-direction:column; gap:4px; padding:10px; z-index:2;
+  .vkeyfloat { position:absolute; z-index:3; transform-origin:0 0; }
+  .vkey { position:relative; box-sizing:border-box; display:flex; flex-direction:column; gap:4px; padding:10px; z-index:2;
     border:1px solid var(--divider-color); border-radius:10px; background:var(--card-background-color, var(--ha-card-background)); font-size:calc(12px * var(--fs, 1)); }
   .vkey .vkhead { font-weight:600; margin:0 0 4px 2px; }
   .vkey .vkrow { justify-content:flex-start; width:100%; box-sizing:border-box; font-size:calc(11.5px * var(--fs, 1)); }
