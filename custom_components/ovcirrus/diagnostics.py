@@ -25,7 +25,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry) -> dict
             "client_count": len(data.clients),
             # The link-quality and traffic fields of a few wireless sessions (no MACs or addresses), to see the
             # units Cirrus uses for its rate fields.
-            "client_stats_sample": [{k: c.get(k) for k in WIFI_STAT_KEYS} for c in data.clients[:8]],
+            "client_stats_sample": [{k: c.get(k) for k in WIFI_STAT_KEYS} for c in list(data.clients.values())[:8]],
             "topology": data.topology,
             "lldp": data.lldp,
             "mac_table_sizes": {s: len(t.macs) for s, t in data.switch_tables.items()},
