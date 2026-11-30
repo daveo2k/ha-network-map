@@ -13,6 +13,8 @@ MAC_RE = re.compile(r"\b([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\
 IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 PORT_RE = re.compile(r"^\d+/\d+(?:/\d+)?[A-Za-z]?$")
 CMD_TIMEOUT = 40
+IDLE_TIMEOUT = 8  # interactive shell: this long with no output means the command has finished
+PROMPT_RE = re.compile(r"\S+-?[>#] ?$")  # an AOS prompt ("Switch-> ") at the end of what has been read
 
 
 class SshError(Exception):
@@ -95,15 +97,36 @@ async def _run_commands(conn, commands: list[str]) -> list[str]:
     except Exception as err:  # noqa: BLE001 - exec may be unsupported
         _LOGGER.debug("SSH exec mode failed (%s), trying interactive shell", err)
 
-    # AOS has no `echo`, so split the transcript on the echoed command lines.
+    # Interactive: wait for the CLI prompt before each command (typed-ahead lines can be lost while AOS starts its
+    # shell), and keep everything read so far even when the session never closes by itself.
     proc = await conn.create_process(term_type="vt100", term_size=(250, 1000))
-    proc.stdin.write("".join(f"{c}\n" for c in commands) + "exit\n")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + CMD_TIMEOUT * (len(commands) + 1)
+    buf: list[str] = []
+
+    async def until_prompt() -> None:
+        start = len("".join(buf))
+        while loop.time() < deadline:
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(65536), min(IDLE_TIMEOUT, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                return  # quiet for a while: take what came
+            if not chunk:
+                return  # session closed
+            buf.append(str(chunk))
+            if PROMPT_RE.search("".join(buf)[start:]):
+                return
+
     try:
-        data = await asyncio.wait_for(proc.stdout.read(), CMD_TIMEOUT)
-    except asyncio.TimeoutError:
-        data = ""
-    proc.close()
-    return split_transcript(str(data), commands)
+        await until_prompt()  # banner and first prompt
+        for cmd in commands:
+            proc.stdin.write(f"{cmd}\n")
+            await until_prompt()
+        proc.stdin.write("exit\n")
+    finally:
+        proc.close()
+    # AOS has no `echo`, so split the transcript on the echoed command lines.
+    return split_transcript("".join(buf), commands)
 
 
 def split_transcript(text: str, commands: list[str]) -> list[str]:
