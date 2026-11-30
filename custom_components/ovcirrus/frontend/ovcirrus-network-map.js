@@ -428,6 +428,7 @@ const LAYOUT_KEY = "ovcirrus-layout";
 const COL_MIN_KEY = "ovcirrus-col-min"; // columns layout: the depths shown as icons only
 const COL_TOP = 30; // columns layout: room above the map for the column collapse buttons
 const COL_GAP_MIN = 70; // space after a column shrunk to icons
+const PHONE_W = 600; // a card narrower than this gets the phone layout: drill-down columns, details as a bottom sheet
 const FIT_DEPTH = 2; // columns layout: fit the zoom to columns 0-2 (Internet, gateway, switches); deeper ones scroll
 const COL_GAP = 150; // space between columns: room for the curves and their VLAN lines
 const VLAN_LINE_GAP = 6; // spacing between the parallel per-VLAN lines of one link (closer reads as a shimmer)
@@ -1014,7 +1015,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         // flickers the map and swallows clicks. A real resize still gets through once it passes this.
         if (w && (this._lastW == null || Math.abs(w - this._lastW) > 24)) {
           this._lastW = w;
-          if (this._sites && (this._zoom == null || this._needsMeasure)) {
+          if (this._sites && (this._zoom == null || this._needsMeasure || w < PHONE_W !== !!this._phone)) {
             this._needsMeasure = false;
             this._render();
           }
@@ -1407,6 +1408,7 @@ class OvCirrusNetworkMap extends HTMLElement {
   // The first two columns (Internet and the gateway) are always there, so they are never collapsed. While a
   // VLAN is picked in the key, only devices and clients in that VLAN (and the devices leading to them) show.
   _colKids(n) {
+    if (this._drillOn && n._depth > 0) return []; // phone: two columns, the device in focus and its children
     if (!n.groups.some((g) => g.children.length) || (n._depth >= 2 && this._isCollapsed(n))) return [];
     const kids = n.groups.flatMap((g) => g.children.map((c) => ({ c, g })));
     return VLAN_SELECTED === null ? kids : kids.filter(({ c }) => this._inVlan(c, VLAN_SELECTED));
@@ -1505,7 +1507,7 @@ class OvCirrusNetworkMap extends HTMLElement {
   // of them, so expanding an AP pushes the devices under it down (like AP4 under AP3's clients).
   _placeCols(root, out) {
     const colW = [];
-    const mins = this._colMins();
+    const mins = this._drillOn ? new Set([0]) : this._colMins();
     const visit = (n, d) => {
       n._groups = n.groups.filter((g) => g.children.length);
       n._collapsed = n._groups.length > 0 && this._isCollapsed(n);
@@ -1641,7 +1643,49 @@ class OvCirrusNetworkMap extends HTMLElement {
   }
 
   // A button over each column of the columns layout that shrinks it to icons only (or back).
+  // Phone: the device in focus (and the path to it from Internet). Defaults to where the network first branches
+  // (past Internet, the router and a lone switch), and falls back there when the focus has gone or has nothing below.
+  _drillNode(root) {
+    const hasKids = (n) => n.groups.some((g) => g.children.length);
+    let path = null;
+    const find = (n, trail) => {
+      if (n.id === this._drill) return (path = [...trail, n]), true;
+      return n.groups.some((g) => g.children.some((c) => find(c, [...trail, n])));
+    };
+    if (this._drill == null || !find(root, []) || !hasKids(path[path.length - 1])) {
+      path = [root];
+      for (;;) {
+        const kids = path[path.length - 1].groups.flatMap((g) => g.children);
+        if (kids.length !== 1 || !hasKids(kids[0])) break;
+        path.push(kids[0]);
+      }
+      this._drill = path[path.length - 1].id;
+    }
+    this._drillPath = path;
+    return path[path.length - 1];
+  }
+
+  _crumbs() {
+    const p = this._drillPath || [];
+    return `<div class="crumbs">${p
+      .map((n, i) =>
+        i === p.length - 1
+          ? `<button class="crumb cur${this._selected === n.id ? " on" : ""}" data-crumbsel="${esc(n.id)}" title="Details">${esc(n.name)}<ha-icon icon="mdi:information-outline"></ha-icon></button>`
+          : `<button class="crumb" data-crumb="${esc(n.id)}">${esc(n.name)}</button><span class="crsep">›</span>`
+      )
+      .join("")}</div>`;
+  }
+
+  _goDrill(id) {
+    this._drill = id;
+    this._phoneZoom = null; // fit the new pair of columns
+    this._selected = null;
+    this._drillMoved = true; // start the new view at its top left
+    this._render();
+  }
+
   _colButtons(out) {
+    if (this._drillOn) return "";
     const xs = new Map();
     for (const n of out.nodes) {
       const prev = xs.get(n._depth);
@@ -1730,6 +1774,11 @@ class OvCirrusNetworkMap extends HTMLElement {
     let body = "";
     let W = 0;
     let H = 0;
+    const cardW = prevVp?.clientWidth || this.getBoundingClientRect().width || 800;
+    this._phone = cfg.phone_layout !== false && cardW > 0 && cardW < PHONE_W;
+    this.toggleAttribute("phone", this._phone);
+    this._drillOn = this._phone;
+    if (this._phone) this._editLayout = false; // nothing to drag in the phone layout
     if (site) {
       const root = site.root;
       applyFontScale(textFs(this._tp));
@@ -1763,17 +1812,18 @@ class OvCirrusNetworkMap extends HTMLElement {
       // In fit mode wide rows wrap so the map fits at MIN_FIT or larger; a chosen zoom wraps to the same width
       // so the layout does not jump when zooming.
       this._wrapW = cfg.wrap === false ? Infinity : Math.max(700, availW / MIN_FIT - 40);
-      const cols = this._layout === "columns";
+      const cols = this._layout === "columns" || this._phone;
       const out = { nodes: [], groups: [], edges: [], trunks: [], maxY: 0 };
       let vkey = null;
       if (cols) {
         // Left-to-right columns; saved drag positions belong to the tree layout and are not used here.
         this._vlanMemo = new Map(); // membership is worked out afresh from each update's data
         this._fanDots = new Set();
-        this._placeCols(root, out);
+        this._placeCols(this._drillOn ? this._drillNode(root) : root, out);
         this._finalize(out);
         W = out.maxX + 40;
-        vkey = this._vlanKey(site, root);
+        // Phone: the VLAN chips sit above the map instead of the key on it.
+        vkey = this._drillOn ? null : this._vlanKey(site, root);
         if (vkey) out.maxY = Math.max(out.maxY, vkey.bottom);
       } else {
         // Picking a VLAN shows only what is in it, as in the vertical tree: the tree is laid out from a pruned
@@ -1957,8 +2007,10 @@ class OvCirrusNetworkMap extends HTMLElement {
       const nodes = out.nodes
         .map((n) => {
           // Internet and the gateway are always shown expanded in the columns layout: no toggle on them.
-          const hasKids = n.groups.some((g) => g.children.length) && !(cols && n._depth < 2);
-          const toggle = hasKids
+          const hasKids = n.groups.some((g) => g.children.length) && (this._drillOn ? n._depth === 1 : !(cols && n._depth < 2));
+          const toggle = hasKids && this._drillOn
+            ? `<button class="toggle drill" title="Open">›</button>`
+            : hasKids
             ? `<button class="toggle" data-toggle="${esc(n.id)}" title="${n._collapsed ? "Expand" : "Collapse"}">${n._collapsed ? "+" : "−"}</button>`
             : "";
           const badge =
@@ -1988,8 +2040,9 @@ class OvCirrusNetworkMap extends HTMLElement {
 
       const vpWidth = prevVp?.clientWidth || this.getBoundingClientRect().width || 800;
       // Fit leaves room for a scrollbar, so the one a tall map brings does not push it into side-scrolling.
-      const fitW = cols ? Math.min(W, this._colFitW || W) : W;
-      const zoom = this._drag ? this._drag.zoom : this._zoom ?? Math.min(1, Math.max(0.35, (vpWidth - 24) / fitW));
+      const fitW = this._drillOn ? W : cols ? Math.min(W, this._colFitW || W) : W;
+      const userZoom = this._drillOn ? this._phoneZoom : this._zoom;
+      const zoom = this._drag ? this._drag.zoom : userZoom ?? Math.min(this._drillOn ? 1.15 : 1, Math.max(0.35, (vpWidth - 24) / fitW));
       this._fitZoom = zoom;
       this._lastZoom = zoom;
       body = `<div class="sizer" style="width:${W * zoom}px;height:${H * zoom}px">
@@ -2189,7 +2242,8 @@ class OvCirrusNetworkMap extends HTMLElement {
       <ha-card>
         <div class="header">
           ${cfg.title === false ? "" : `<div class="title">${esc(cfg.title || "Network map")}</div>`}${siteSel}
-          ${site ? this._tabsHtml(site) : ""}
+          ${this._phone ? `<button class="phmenubtn${this._phMenu ? " on" : ""}" data-phmenu aria-label="Menu" aria-expanded="${!!this._phMenu}"><ha-icon icon="mdi:menu"></ha-icon></button>` : ""}
+          ${site ? this._tabsHtml(site) : ""}${this._phone ? `<div class="phtools"${this._phMenu ? "" : " hidden"}>` : ""}
           <div class="stats">${stats}</div>
           ${
             this._canEditLayout() && this._tab === "map"
@@ -2197,17 +2251,17 @@ class OvCirrusNetworkMap extends HTMLElement {
                   this._editLayout
                     ? `<span class="hint">Drag devices to arrange the map${this._snap ? " (hold Alt to place freely)" : ""}</span><button data-layout="add" title="Add a server or other wired device to the map">+ Add device</button><button data-layout="snap" class="${this._snap ? "on" : ""}" aria-pressed="${this._snap}" title="Snap devices to a ${this._grid}px grid">Snap to grid</button><button data-layout="reset" title="Put every device back where it was drawn automatically">Reset layout</button><button data-layout="done" class="on">Done</button>`
                     : `${this._isAdmin ? `<button data-layout="add" title="Add a server or other wired device to the map">+ Add device</button>` : ""}${
-                        this._layout === "columns" ? "" : `<button data-layout="edit" title="Drag devices to rearrange the map">Edit layout</button>`
+                        this._layout === "columns" || this._phone ? "" : `<button data-layout="edit" title="Drag devices to rearrange the map">Edit layout</button>`
                       }`
                 }</div>`
               : ""
           }<div class="zoom">
             <span class="viewwrap"><button class="viewbtn${this._viewOpen ? " on" : ""}" data-viewmenu aria-haspopup="true" aria-expanded="${!!this._viewOpen}" title="Text, client and device size"><ha-icon icon="mdi:tune-variant"></ha-icon>View</button>${this._viewOpen ? this._viewMenu() : ""}</span>
             ${this._tab === "map" ? "" : "<!--"}<span class="grp" title="Zoom"><ha-icon icon="mdi:magnify"></ha-icon><button data-zoom="-" title="Zoom out" aria-label="Zoom out">−</button><button data-zoom="fit" title="Fit to width">fit</button><button data-zoom="+" title="Zoom in" aria-label="Zoom in">+</button></span>${this._tab === "map" ? "" : "-->"}
-          </div>
+          </div>${this._phone ? "</div>" : ""}
         </div>${warn}${
           // The columns layout draws its VLAN key on the map itself, so the bar above it is left out.
-          this._tab === "map" && site && Object.keys(site.vlans || {}).length && cfg.show_vlans !== false && this._layout !== "columns"
+          this._tab === "map" && site && Object.keys(site.vlans || {}).length && cfg.show_vlans !== false && (this._layout !== "columns" || this._drillOn)
             ? `<div class="vlans"><span class="vlabel">VLANs</span>${Object.entries(site.vlans)
                 .map(
                   ([id, v]) =>
@@ -2215,7 +2269,7 @@ class OvCirrusNetworkMap extends HTMLElement {
                 )
                 .join("")}${this._vlan != null ? `<button class="vchip clear" data-vlan="">Clear</button>` : ""}</div>`
             : ""
-        }${this._tab === "map" && site ? this._unpRow(site) : ""}
+        }${this._tab === "map" && site ? this._unpRow(site) : ""}${this._tab === "map" && site && this._drillOn ? this._crumbs() : ""}
         <div class="viewport${this._tab === "map" ? "" : " listview"}" style="${cfg.height === "fill" ? "" : `height:${cfg.height}px`}">${
           this._error && !site ? `<div class="empty">${esc(this._error)}</div>`
           : this._tab === "ip" ? this._ipamView(site)
@@ -2255,7 +2309,8 @@ class OvCirrusNetworkMap extends HTMLElement {
         if (svg) svg.setAttribute("width", right);
       }
     }
-    if (scroll && vp) [vp.scrollLeft, vp.scrollTop] = scroll;
+    if (scroll && vp && !this._drillMoved) [vp.scrollLeft, vp.scrollTop] = scroll;
+    this._drillMoved = false;
     // Columns: after opening a device, bring the new right-hand column into view (the left columns scroll off).
     // Done once the frame is drawn (another redraw may land first), and by asking the browser to show the first
     // client, so whichever box does the sideways scrolling (the map, or the dashboard around it) moves.
@@ -2286,6 +2341,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       };
       vp.querySelectorAll("path.hit").forEach((h) => {
         const show = (ev) => {
+          if (ev.pointerType === "touch") return;
           const n = this._index?.get(h.dataset.hc);
           const w = linkInfo(n);
           if (!w) return;
@@ -3554,6 +3610,60 @@ class OvCirrusNetworkMap extends HTMLElement {
       </div>`;
   }
 
+  _bindPhone(root) {
+    if (!this._phone) return;
+    const vp = root.querySelector(".viewport");
+    const canvas = vp?.querySelector(".canvas");
+    const sizer = vp?.querySelector(".sizer");
+    if (vp && canvas && sizer && this._tab === "map") {
+      const pts = new Map();
+      let pinch = null;
+      const dist = () => {
+        const [a, b] = [...pts.values()];
+        return Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      };
+      vp.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "touch") return;
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pts.size === 2) pinch = { d: dist(), z: this._lastZoom || 1, cur: null };
+      });
+      vp.addEventListener("pointermove", (e) => {
+        if (!pts.has(e.pointerId)) return;
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (!pinch || pts.size !== 2) return;
+        // Scale what is drawn straight away; the map is redrawn at the new size when the fingers lift.
+        const z = Math.min(2, Math.max(0.3, (pinch.z * dist()) / pinch.d));
+        pinch.cur = z;
+        canvas.style.transform = `scale(${z})`;
+        sizer.style.width = `${parseFloat(canvas.style.width) * z}px`;
+        sizer.style.height = `${parseFloat(canvas.style.height) * z}px`;
+      });
+      const end = (e) => {
+        pts.delete(e.pointerId);
+        if (pinch && pts.size < 2) {
+          const z = pinch.cur;
+          pinch = null;
+          if (z) {
+            this._phoneZoom = z;
+            this._render();
+          }
+        }
+      };
+      vp.addEventListener("pointerup", end);
+      vp.addEventListener("pointercancel", end);
+    }
+    const sheet = root.querySelector(".panel");
+    const head = sheet?.querySelector(".ptitle");
+    if (head) {
+      let y0 = null;
+      head.addEventListener("pointerdown", (e) => (y0 = e.clientY));
+      head.addEventListener("pointerup", (e) => {
+        if (y0 != null && e.clientY - y0 > 50) sheet.querySelector("[data-close], [data-formclose]")?.click();
+        y0 = null;
+      });
+    }
+  }
+
   _canEditLayout() {
     const mode = this._config.layout_editing;
     return mode === true || (mode !== false && this._isAdmin);
@@ -3674,10 +3784,24 @@ class OvCirrusNetworkMap extends HTMLElement {
           this._suppressClick = false;
           return;
         }
+        // Phone: tapping a device that has something below it opens it (it becomes the left column).
+        const tapped = this._drillOn && this._index?.get(el.dataset.id);
+        if (tapped && tapped._depth === 1 && tapped.groups.some((g) => g.children.length)) return this._goDrill(tapped.id);
         this._selected = this._selected === el.dataset.id ? null : el.dataset.id;
         this._render();
       })
     );
+    root.querySelectorAll("[data-crumb]").forEach((b) => b.addEventListener("click", () => this._goDrill(b.dataset.crumb)));
+    root.querySelector("[data-crumbsel]")?.addEventListener("click", (ev) => {
+      const id = ev.currentTarget.dataset.crumbsel;
+      this._selected = this._selected === id ? null : id;
+      this._render();
+    });
+    root.querySelector("[data-phmenu]")?.addEventListener("click", () => {
+      this._phMenu = !this._phMenu;
+      this._render();
+    });
+    this._bindPhone(root);
     root.querySelector("[data-close]")?.addEventListener("click", () => {
       this._selected = null;
       this._editing = false;
@@ -4116,6 +4240,11 @@ class OvCirrusNetworkMap extends HTMLElement {
     }
     root.querySelectorAll("[data-zoom]").forEach((b) =>
       b.addEventListener("click", () => {
+        if (this._drillOn) {
+          const pz = this._phoneZoom ?? this._fitZoom ?? 1;
+          this._phoneZoom = b.dataset.zoom === "fit" ? null : Math.min(2, Math.max(0.3, pz * (b.dataset.zoom === "+" ? 1.2 : 1 / 1.2)));
+          return this._render();
+        }
         const z = this._zoom ?? this._fitZoom ?? 1;
         if (b.dataset.zoom === "fit") this._zoom = null;
         else this._zoom = Math.min(2, Math.max(0.2, z * (b.dataset.zoom === "+" ? 1.2 : 1 / 1.2)));
@@ -4906,6 +5035,31 @@ const STYLE = `
   td { padding:3px 4px; border-top:1px solid var(--divider-color); vertical-align:top; word-break:break-word; }
   td:first-child { color:var(--secondary-text-color); width:34%; max-width:150px; overflow-wrap:anywhere; word-break:normal; }
   td + td { overflow-wrap:anywhere; word-break:normal; }
+  /* phone layout */
+  .phmenubtn { margin-left:auto; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:0;
+    border:1px solid var(--divider-color); border-radius:8px; background:var(--card-background-color); color:var(--primary-text-color); }
+  .phmenubtn.on { border-color:var(--primary-color); color:var(--primary-color); }
+  .phtools { display:flex; flex-wrap:wrap; align-items:center; gap:10px; width:100%; }
+  .phtools[hidden] { display:none !important; }
+  .phtools .stats { margin-left:0; }
+  .crumbs { display:flex; align-items:center; gap:2px; padding:4px 8px; overflow-x:auto; white-space:nowrap; border-bottom:1px solid var(--divider-color); }
+  .crumb { border:0; background:none; color:var(--primary-color); font:inherit; font-size:14px; padding:8px 6px; border-radius:6px; cursor:pointer; }
+  .crumb.cur { color:var(--primary-text-color); font-weight:600; display:inline-flex; align-items:center; gap:4px; }
+  .crumb.cur.on { background:color-mix(in srgb, var(--primary-color) 12%, transparent); }
+  .crumb ha-icon { --mdc-icon-size:16px; color:var(--secondary-text-color); }
+  .crsep { color:var(--secondary-text-color); }
+  .toggle.drill { font-size:17px; line-height:17px; font-weight:600; }
+  :host([phone]) .header { padding:8px 10px; gap:8px; }
+  :host([phone]) .viewport { touch-action:pan-x pan-y; }
+  /* phone: tabs, VLAN and UNP chips stay on one line each and scroll sideways, so the map keeps the screen */
+  :host([phone]) .tabs { max-width:100%; overflow-x:auto; scrollbar-width:none; }
+  :host([phone]) .vlans { flex-wrap:nowrap; overflow-x:auto; padding:6px 10px; scrollbar-width:none; }
+  :host([phone]) .vlans > * { flex:0 0 auto; }
+  :host([phone]) .panel, :host([phone]) .panel.wide, :host([phone]) .panel.xwide { position:fixed; left:0; right:0; bottom:0; top:auto;
+    width:auto; max-width:none; max-height:72vh; border-radius:14px 14px 0 0; padding-top:20px; z-index:20; box-shadow:0 -4px 24px rgba(0,0,0,.28); }
+  :host([phone]) .panel::before { content:""; position:absolute; top:7px; left:50%; width:40px; height:4px; margin-left:-20px; border-radius:2px;
+    background:var(--divider-color); }
+  :host([phone]) .panel .ptitle { touch-action:none; }
 `;
 
 // ---------- sidebar panel: the map full screen in the main pane ----------
