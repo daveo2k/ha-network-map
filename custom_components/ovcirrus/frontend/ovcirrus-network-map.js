@@ -428,7 +428,7 @@ const LAYOUT_KEY = "ovcirrus-layout";
 const COL_MIN_KEY = "ovcirrus-col-min"; // columns layout: the depths shown as icons only
 const COL_TOP = 30; // columns layout: room above the map for the column collapse buttons
 const COL_GAP_MIN = 70; // space after a column shrunk to icons
-const PHONE_W = 600; // a card narrower than this gets the phone layout: drill-down columns, details as a bottom sheet
+const PHONE_W = 600; // a screen narrower than this gets the phone layout: drill-down columns, details as a bottom sheet
 const FIT_DEPTH = 2; // columns layout: fit the zoom to columns 0-2 (Internet, gateway, switches); deeper ones scroll
 const COL_GAP = 150; // space between columns: room for the curves and their VLAN lines
 const VLAN_LINE_GAP = 6; // spacing between the parallel per-VLAN lines of one link (closer reads as a shimmer)
@@ -1015,7 +1015,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         // flickers the map and swallows clicks. A real resize still gets through once it passes this.
         if (w && (this._lastW == null || Math.abs(w - this._lastW) > 24)) {
           this._lastW = w;
-          if (this._sites && (this._zoom == null || this._needsMeasure || w < PHONE_W !== !!this._phone)) {
+          if (this._sites && (this._zoom == null || this._needsMeasure || window.innerWidth < PHONE_W !== !!this._phone)) {
             this._needsMeasure = false;
             this._render();
           }
@@ -1774,8 +1774,8 @@ class OvCirrusNetworkMap extends HTMLElement {
     let body = "";
     let W = 0;
     let H = 0;
-    const cardW = prevVp?.clientWidth || this.getBoundingClientRect().width || 800;
-    this._phone = cfg.phone_layout !== false && cardW > 0 && cardW < PHONE_W;
+    // Phone layout follows the screen, not the card: a narrow card in a desktop dashboard column keeps the full map.
+    this._phone = cfg.phone_layout !== false && window.innerWidth > 0 && window.innerWidth < PHONE_W;
     this.toggleAttribute("phone", this._phone);
     this._drillOn = this._phone;
     if (this._phone) this._editLayout = false; // nothing to drag in the phone layout
