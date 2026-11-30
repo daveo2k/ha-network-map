@@ -37,6 +37,7 @@ TYPES: dict[str, tuple[str, str]] = {
     "nas": ("NAS", "mdi:nas"),
     "server": ("Server", "mdi:server"),
     "network": ("Network device", "mdi:router-wireless"),
+    "switch": ("Network switch", "mdi:switch"),
     "ev": ("EV charger", "mdi:ev-station"),
     "vacuum": ("Robot vacuum", "mdi:robot-vacuum"),
     "unknown": ("Device", "mdi:devices"),

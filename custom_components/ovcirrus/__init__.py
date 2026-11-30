@@ -110,6 +110,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     frontend.add_extra_js_url(hass, f"{CARD_URL}?v={VERSION}")
     websocket_api.async_register_command(hass, ws_topology)
     websocket_api.async_register_command(hass, ws_set_override)
+    websocket_api.async_register_command(hass, ws_set_parent)
     websocket_api.async_register_command(hass, ws_discover)
     websocket_api.async_register_command(hass, ws_set_position)
     websocket_api.async_register_command(hass, ws_save_device)
@@ -327,6 +328,28 @@ def _coordinator(hass: HomeAssistant, entry_id: str) -> CirrusCoordinator | None
     if not entry or entry.domain != DOMAIN or entry.state is not ConfigEntryState.LOADED:
         return None
     return entry.runtime_data
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ovcirrus/set_parent",
+        vol.Required("entry_id"): str,
+        vol.Required("mac"): str,
+        vol.Optional("parent"): vol.Any(None, str),
+    }
+)
+@callback
+def ws_set_parent(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Move a device on the map: draw it as connected to another device (None = where the map works it out)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    mac = norm_mac(msg["mac"])
+    if not coordinator or not mac:
+        connection.send_error(msg["id"], "not_found", "Unknown entry or MAC")
+        return
+    coordinator.store.set_parent(mac, (msg.get("parent") or "").strip() or None)
+    coordinator.rebuild()
+    connection.send_result(msg["id"], {"ok": True})
 
 
 @websocket_api.require_admin

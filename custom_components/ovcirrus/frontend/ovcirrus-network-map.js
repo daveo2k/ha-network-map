@@ -425,6 +425,9 @@ const LINK_GRAPHS_KEY = "ovcirrus-link-graphs";
 // Map layout: "tree" (top-down, the original) or "columns" (left to right: Internet, gateway, switches, APs,
 // clients, each column stacked top to bottom). Remembered per browser; the card's `layout` option is the default.
 const LAYOUT_KEY = "ovcirrus-layout";
+const COL_MIN_KEY = "ovcirrus-col-min"; // columns layout: the depths shown as icons only
+const COL_TOP = 30; // columns layout: room above the map for the column collapse buttons
+const COL_GAP_MIN = 70; // space after a column shrunk to icons
 const COL_GAP = 150; // space between columns: room for the curves and their VLAN lines
 const VLAN_LINE_GAP = 6; // spacing between the parallel per-VLAN lines of one link (closer reads as a shimmer)
 const SPARK_W = 44, SPARK_H = 12;
@@ -1456,6 +1459,39 @@ class OvCirrusNetworkMap extends HTMLElement {
   }
 
   // Rows of link labels drawn above a device in the columns layout (one per physical link of a bundle).
+  // Columns the user has shrunk to icons only (kept per browser).
+  _colMins() {
+    if (!this._colMinSet) {
+      let v = [];
+      try {
+        v = JSON.parse(localStorage.getItem(COL_MIN_KEY) || "[]");
+      } catch (e) {
+        v = [];
+      }
+      this._colMinSet = new Set(Array.isArray(v) ? v.map(Number) : []);
+    }
+    return this._colMinSet;
+  }
+
+  _toggleColMin(d) {
+    const s = this._colMins();
+    s.has(d) ? s.delete(d) : s.add(d);
+    try {
+      localStorage.setItem(COL_MIN_KEY, JSON.stringify([...s]));
+    } catch (e) {
+      /* private mode: kept for this page only */
+    }
+    this._render();
+  }
+
+  // An icon-only device box: the ring, plus its expand toggle.
+  _compactWidth(n) {
+    const ring = n.graphic?.type === "switch" ? Math.round(ringSize(n) * 1.1) : ringSize(n);
+    const outer = ring + (BIG_KINDS.has(n.kind) ? 6 : 4);
+    const toggle = n.groups.some((g) => g.children.length) ? 30 : 0;
+    return Math.round(12 + outer + toggle + 8);
+  }
+
   _colLabelRows(n) {
     const link = n.link || {};
     const members = link.links || [];
@@ -1468,18 +1504,22 @@ class OvCirrusNetworkMap extends HTMLElement {
   // of them, so expanding an AP pushes the devices under it down (like AP4 under AP3's clients).
   _placeCols(root, out) {
     const colW = [];
+    const mins = this._colMins();
     const visit = (n, d) => {
       n._groups = n.groups.filter((g) => g.children.length);
       n._collapsed = n._groups.length > 0 && this._isCollapsed(n);
       n._depth = d;
       n._box = null;
       n._lane = null;
+      n._compact = mins.has(d);
+      if (n._compact) n._cw = this._compactWidth(n);
       colW[d] = Math.max(colW[d] || 0, n._cw);
       for (const { c } of this._colKids(n)) visit(c, d + 1);
     };
     visit(root, 0);
     const colX = [];
-    colW.forEach((w, d) => (colX[d] = d ? colX[d - 1] + colW[d - 1] + COL_GAP : 20));
+    // After a shrunk column the curves need less room (its links carry just the port name).
+    colW.forEach((w, d) => (colX[d] = d ? colX[d - 1] + colW[d - 1] + (mins.has(d - 1) ? COL_GAP_MIN : COL_GAP) : 20));
     // top: where this device's link labels start (its box sits below them). floor: the highest point its first
     // child's labels may use, so a first child's box lines up level with its parent's box (the labels go above,
     // into space nothing else uses) without reaching up into what was placed before.
@@ -1519,7 +1559,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     // The top row (root and each first child) shares one centre line, set low enough for its tallest label stack.
     let mid = 0;
     for (let n = root; n; n = this._colKids(n)[0]?.c) mid = Math.max(mid, this._colLabelRows(n) * LABEL_ROW + (n._ch || CHIP_H) / 2);
-    place(root, 20 + mid - (root._ch || CHIP_H) / 2, 20);
+    place(root, COL_TOP + 20 + mid - (root._ch || CHIP_H) / 2, COL_TOP + 20);
     // Fit scales to the device columns only: opening an AP adds a client column that scrolls into view instead
     // of shrinking the whole map. The width runs to the end of the last column holding a device, plus room for
     // its toggle; the client columns beyond it scroll.
@@ -1562,7 +1602,9 @@ class OvCirrusNetworkMap extends HTMLElement {
       rows.forEach((m, i) => {
         const key = `${e.cid}:${i}`;
         const y = t._y - LABEL_ROW * (rows.length - i) - 2;
-        const html = members.length > 1
+        const html = t._compact
+          ? `<span title="${esc(m?.label || e.label)}">${esc(m?.label || e.label)}</span>`
+          : members.length > 1
           ? `<b>${esc(m.label)}</b>${m.speed ? ` ${esc(m.speed)}` : ""} ${vlanChips(m, 4, key)}${peerHtml(m.peer)}`
           : `${esc(e.label)} ${m ? vlanChips(m, 3, key) : ""}${m?.peer ? peerHtml(m.peer) : ""}${
               e.rate
@@ -1594,6 +1636,25 @@ class OvCirrusNetworkMap extends HTMLElement {
         return `<path class="${cls}" style="--c:${vlanColor(v.id)};stroke-dashoffset:${(i * 3) % 10}" d="${curve(k)}"><title>VLAN ${esc(v.id)}${esc(name)} (${v.tagged ? "tagged" : "untagged"})</title></path>`;
       })
       .join("") + dot + hit;
+  }
+
+  // A button over each column of the columns layout that shrinks it to icons only (or back).
+  _colButtons(out) {
+    const xs = new Map();
+    for (const n of out.nodes) {
+      const prev = xs.get(n._depth);
+      if (!prev || n._x < prev.x) xs.set(n._depth, { x: n._x, w: n._rw || n._cw });
+    }
+    const mins = this._colMins();
+    const top = 6; // above the first row of link labels (the layout starts COL_TOP lower)
+    return [...xs.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([d, c]) => {
+        const on = mins.has(d);
+        return `<button class="colmin${on ? " on" : ""}" data-colmin="${d}" style="left:${c.x}px;top:${top}px"
+          title="${on ? "Show this column in full" : "Shrink this column to icons, to make room on the right"}">${on ? "▸" : "◂"}</button>`;
+      })
+      .join("");
   }
 
   // After placement: shift everything into view and resolve edge end points.
@@ -1913,7 +1974,8 @@ class OvCirrusNetworkMap extends HTMLElement {
           const big = BIG_KINDS.has(n.kind) ? " big" : "";
           const square = n.graphic?.type === "switch" ? " square" : ""; // rounded-square icon (switches)
           const client = CLIENT_KINDS.has(n.kind) ? " client" : "";
-          return `<div class="node ${esc(n.kind)}${big}${square}${client}${sel}" data-id="${esc(n.id)}" style="left:${n._x}px;top:${n._y}px;width:${n._rw || n._cw}px;height:${n._ch || CHIP_H}px;--rs:${ringSize(n)}px">
+          const compact = n._compact ? " compact" : "";
+          return `<div class="node ${esc(n.kind)}${big}${square}${client}${compact}${sel}" data-id="${esc(n.id)}"${n._compact ? ` title="${esc(n.name)}${n.subtitle ? " · " + esc(n.subtitle) : ""}"` : ""} style="left:${n._x}px;top:${n._y}px;width:${n._rw || n._cw}px;height:${n._ch || CHIP_H}px;--rs:${ringSize(n)}px">
               <div class="ring ${esc(n.status)} ${n.graphic ? "g-" + esc(n.graphic.type) : ""}${n.photo && !n.graphic ? " hasphoto" : ""}"${big ? ` style="--rs:${ringSize(n)}px;--bs:${Math.round(16 * DEVICE_SCALE)}px"` : ""}>${
                 n.graphic ? deviceGraphic(n, true) : n.photo ? `<img class="cphoto" src="${esc(n.photo)}" alt="" loading="lazy">` : `<ha-icon icon="${esc(n.icon)}"></ha-icon>`
               }${badge}</div>
@@ -1931,7 +1993,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       body = `<div class="sizer" style="width:${W * zoom}px;height:${H * zoom}px">
           <div class="canvas${this._editLayout && this._snap ? " grid" : ""}" style="width:${W}px;height:${H}px;transform:scale(${zoom});--fs:${textFs(this._tp).toFixed(4)};--grid:${this._grid}px">
             ${groups}<svg width="${W}" height="${H}">${edges}</svg>
-            ${labels.map((l) => `<div class="elabel${l.dim ? " dim" : ""}${l.open ? " open" : ""}" data-gid="${esc(l.gid || "")}" style="left:${l.x}px;top:${l.y}px">${l.html}</div>`).join("")}${nodes}
+            ${cols ? this._colButtons(out) : ""}${labels.map((l) => `<div class="elabel${l.dim ? " dim" : ""}${l.open ? " open" : ""}" data-gid="${esc(l.gid || "")}" style="left:${l.x}px;top:${l.y}px">${l.html}</div>`).join("")}${nodes}
           </div></div>${
             // The key floats over the map (outside the scaled canvas) so it can follow the visible left edge when
             // the map is scrolled sideways; it keeps the map's scale.
@@ -2079,14 +2141,27 @@ class OvCirrusNetworkMap extends HTMLElement {
     const typeOptions = Object.entries(this._types || {})
       .map(([k, v]) => `<option value="${esc(k)}" ${sel?.dev_type === k ? "selected" : ""}>${esc(v)}</option>`)
       .join("");
+    // Where a device can be drawn as connected: switches, unmanaged devices, APs (never itself or under itself).
+    const below = new Set();
+    const markBelow = (n) => {
+      below.add(n.id);
+      for (const g of n.groups || []) for (const c of g.children || []) markBelow(c);
+    };
+    if (sel) markBelow(sel);
+    const KIND_LABEL = { gateway: "Gateway", switch: "Switch", bridge: "Unmanaged", endpoint: "Wired device", ap: "Access point" };
+    const parentOptions = (site?.parents || [])
+      .filter((p) => !below.has(p.id))
+      .map((p) => `<option value="${esc(p.id)}" ${sel?.parent_set === p.id ? "selected" : ""}>${esc(p.name)} · ${esc(KIND_LABEL[p.kind] || p.kind)}</option>`)
+      .join("");
     const editBlock =
       sel?.editable && sel.mac && this._isAdmin
         ? this._editing
           ? `<form class="edit" data-edit="${esc(sel.mac)}"><label>Name<input id="ovc-name" value="${esc(sel.name)}"></label>
                <label>Type<select id="ovc-type"><option value="">Automatic</option>${typeOptions}</select></label>
+               ${sel.kind === "wireless" ? "" : `<label>Connected to<select id="ovc-parent"><option value="">Automatic (from the switch tables)</option>${parentOptions}</select></label>`}
                <div class="row"><button class="act" type="submit">Save</button><button class="act ghost" type="button" data-cancel>Cancel</button>
                <button class="act ghost" type="button" data-reset>Reset to automatic</button></div></form>`
-          : `<button class="act ghost" data-startedit>Rename / change type</button>`
+          : `<button class="act ghost" data-startedit>${sel.kind === "wireless" ? "Rename / change type" : "Rename / change type / move"}</button>`
         : "";
     const photoBlock =
       sel?.photo_key && this._isAdmin
@@ -3745,6 +3820,12 @@ class OvCirrusNetworkMap extends HTMLElement {
         this._render();
       }
     });
+    root.querySelectorAll("[data-colmin]").forEach((b) =>
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._toggleColMin(Number(b.dataset.colmin));
+      })
+    );
     root.querySelector("[data-startedit]")?.addEventListener("click", () => {
       this._editing = true;
       this._render();
@@ -3753,9 +3834,12 @@ class OvCirrusNetworkMap extends HTMLElement {
       this._editing = false;
       this._render();
     });
-    const save = async (mac, name, devType) => {
+    const save = async (mac, name, devType, parent) => {
       try {
         await this._hass.callWS({ type: "ovcirrus/set_override", entry_id: entryId, mac, name, dev_type: devType || null });
+        const cur = this._index?.get(this._selected)?.parent_set || null;
+        if (parent !== undefined && (parent || null) !== cur)
+          await this._hass.callWS({ type: "ovcirrus/set_parent", entry_id: entryId, mac, parent: parent || null });
       } catch (err) {
         console.warn("ovcirrus override failed", err);
       }
@@ -3765,9 +3849,9 @@ class OvCirrusNetworkMap extends HTMLElement {
     const form = root.querySelector("form.edit[data-edit]"); // rename form only, not the device form
     form?.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      save(form.dataset.edit, root.getElementById("ovc-name").value, root.getElementById("ovc-type").value);
+      save(form.dataset.edit, root.getElementById("ovc-name").value, root.getElementById("ovc-type").value, root.getElementById("ovc-parent")?.value);
     });
-    root.querySelector("[data-reset]")?.addEventListener("click", () => save(form.dataset.edit, null, null));
+    root.querySelector("[data-reset]")?.addEventListener("click", () => save(form.dataset.edit, null, null, ""));
     root.querySelector("[data-reload]")?.addEventListener("click", async (ev) => {
       ev.currentTarget.disabled = true;
       ev.currentTarget.textContent = "Reloading…";
@@ -4262,6 +4346,11 @@ class OvCirrusNetworkMap extends HTMLElement {
 }
 
 const STYLE = `
+  .node.compact .txt { display:none; }
+  .colmin { position:absolute; z-index:4; width:24px; height:20px; padding:0; border:1px solid var(--divider-color,#ccc);
+    border-radius:6px; background:var(--card-background-color,#fff); color:var(--secondary-text-color); cursor:pointer;
+    font-size:12px; line-height:18px; opacity:.55; }
+  .colmin:hover, .colmin.on { opacity:1; color:var(--primary-color); border-color:var(--primary-color); }
   :host { display:block; }
   ha-card { overflow:hidden; position:relative; }
   :host([fill]) { height:100%; }

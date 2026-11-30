@@ -975,6 +975,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             rf_profiles={norm_mac(data.devices[s].get("macAddress")): p for s, p in data.rf_profiles.items()},
             entry_id=self.config_entry.entry_id,
             unifi_ips={m: c.get("ip") for m, c in (data.unifi.get("clients") or {}).items() if c.get("ip")},
+            overrides=dict(self.store.overrides),
         )
         maps: dict[str, dict] = {}
         for sid, site in data.sites.items():

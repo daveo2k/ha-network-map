@@ -154,6 +154,7 @@ class MapExtras:
     vlans: dict[str, dict] = field(default_factory=dict)  # VLAN id -> {"name", "up"}
     radios: dict[str, list] = field(default_factory=dict)  # AP MAC -> radio dicts from rf-details
     rf_profiles: dict[str, str] = field(default_factory=dict)  # AP MAC -> RF profile name
+    overrides: dict[str, dict] = field(default_factory=dict)  # MAC -> {"name", "type", "parent"} set on the map
 
 
 # UniFi model codes -> the names on the box
@@ -707,6 +708,12 @@ def build_site_map(
             neighbor = port_neighbor.get((sw_key, entry.port))
             if neighbor and nodes[neighbor]["kind"] in INFRA_KINDS:
                 continue  # learned via an uplink or an AP
+            nmac = nodes[neighbor].get("mac") if neighbor else None
+            if nmac and nmac != mac and nmac[:14] == mac[:14]:
+                # The device on this port's own other MAC (a switch has one per VLAN interface): not a client.
+                nodes[neighbor].setdefault("also_macs", []).append(mac)
+                seen_wired.add(mac)
+                continue
             seen_wired.add(mac)
             port_buckets[(neighbor or sw_key, entry.port)].append((sw_key, entry))
 
@@ -839,6 +846,41 @@ def build_site_map(
             "groups": [],
         })
 
+    # ---- "connected to", set on the map --------------------------------------------
+    from .identify import TYPES  # local import keeps module import order simple
+
+    moved: set[str] = set()
+
+    def under(key: str, anc: str) -> bool:
+        seen = set()
+        while key is not None and key not in seen:
+            if key == anc:
+                return True
+            seen.add(key)
+            key = parent.get(key)
+        return False
+
+    for key, node in nodes.items():
+        target = (extras.overrides.get(node.get("mac") or "") or {}).get("parent")
+        if target and target in nodes and target != key and not under(target, key) and parent.get(key) != target:
+            parent[key] = target
+            edge[key] = {"label": "set by you", "status": "up" if node["status"] != "offline" else "down", "inferred": True}
+            moved.add(key)
+    for by_parent in (wired_by_parent, manual_by_parent):
+        for owner in list(by_parent):
+            keep = []
+            for card in by_parent[owner]:
+                target = (extras.overrides.get(card.get("mac") or "") or {}).get("parent")
+                if target and target in nodes and target != owner:
+                    card["parent_set"] = target
+                    card["details"] = [*card["details"], ["Connected to", f"{nodes[target]['name'] or target} (set by you)"]]
+                    by_parent[target].append(card)
+                else:
+                    if target:
+                        card["parent_set"] = target
+                    keep.append(card)
+            by_parent[owner] = keep
+
     # ---- convert to card tree --------------------------------------------------
     children: dict[str | None, list[str]] = defaultdict(list)
     for key, par in parent.items():
@@ -846,7 +888,8 @@ def build_site_map(
 
     def infra_card(key: str) -> dict:
         node = nodes[key]
-        name = node["name"] or "Unknown device"
+        ov = extras.overrides.get(node.get("mac") or "") or {}
+        name = ov.get("name") or node["name"] or "Unknown device"
         sub = [node.get("ip") or "", node.get("model") or ""]
         if not node.get("ip") and not node.get("model") and node.get("mac"):
             sub = [node["mac"]]
@@ -862,6 +905,9 @@ def build_site_map(
             ("Location", node.get("location")),
             ("Managed by Cirrus", "yes" if node["managed"] else "no"),
             ("Description", node.get("description")),
+            ("Also uses MAC", ", ".join(node.get("also_macs") or []) or None),
+            ("Your type", TYPES.get(ov.get("type"), (None,))[0] if ov.get("type") else None),
+            ("Connected to", "set by you" if ov.get("parent") and key in moved else None),
             ("HA name", node.get("ha_name")),
             ("DNS name", node.get("dns")),
             ("Uplink", (edge.get(key) or {}).get("label")),
@@ -975,9 +1021,13 @@ def build_site_map(
             "kind": node["kind"],
             "name": name,
             "subtitle": " · ".join(s for s in sub if s),
-            "icon": KIND_ICONS.get(node["kind"], "mdi:help-network"),
+            "icon": TYPES[ov["type"]][1] if ov.get("type") in TYPES else KIND_ICONS.get(node["kind"], "mdi:help-network"),
             "status": node["status"],
             "badge": client_count or None,
+            # devices Cirrus does not manage can be renamed, retyped and moved from the map
+            "editable": bool(node.get("mac")) and not node.get("managed") and node["kind"] in ("endpoint", "bridge"),
+            "dev_type": ov.get("type"),
+            "parent_set": ov.get("parent") if key in moved else None,
             "graphic": graphic,
             "mac": node.get("mac"),
             "ip": node.get("ip"),
@@ -1063,6 +1113,11 @@ def build_site_map(
         "site_id": site_id,
         "site_name": site.get("name"),
         "mac_table": bool(switch_tables),
+        "parents": sorted(
+            ({"id": k, "name": (extras.overrides.get(n.get("mac") or "") or {}).get("name") or n["name"] or n.get("mac") or k, "kind": n["kind"]}
+             for k, n in nodes.items() if n["kind"] in ("gateway", "switch", "ap", "bridge", "endpoint")),
+            key=lambda p: (["gateway", "switch", "bridge", "endpoint", "ap"].index(p["kind"]), p["name"].lower()),
+        ),
         "summary": {
             "wireless_clients": len(site_clients),
             "wired_clients": wired_total,

@@ -131,6 +131,22 @@ class EntryStore:
 
     def set_override(self, mac: str, name: str | None, dev_type: str | None) -> None:
         entry = {k: v for k, v in (("name", name), ("type", dev_type)) if v}
+        parent = (self.overrides.get(mac) or {}).get("parent")
+        if parent:
+            entry["parent"] = parent  # renaming keeps where it was moved to
+        if entry:
+            self.overrides[mac] = entry
+        else:
+            self.overrides.pop(mac, None)
+        self.schedule_save()
+
+    def set_parent(self, mac: str, parent: str | None) -> None:
+        """Where the map should draw a device ("connected to"): a device id on the map, or None for automatic."""
+        entry = dict(self.overrides.get(mac) or {})
+        if parent:
+            entry["parent"] = parent
+        else:
+            entry.pop("parent", None)
         if entry:
             self.overrides[mac] = entry
         else:
