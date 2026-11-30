@@ -428,6 +428,7 @@ const LAYOUT_KEY = "ovcirrus-layout";
 const COL_MIN_KEY = "ovcirrus-col-min"; // columns layout: the depths shown as icons only
 const COL_TOP = 30; // columns layout: room above the map for the column collapse buttons
 const COL_GAP_MIN = 70; // space after a column shrunk to icons
+const FIT_DEPTH = 2; // columns layout: fit the zoom to columns 0-2 (Internet, gateway, switches); deeper ones scroll
 const COL_GAP = 150; // space between columns: room for the curves and their VLAN lines
 const VLAN_LINE_GAP = 6; // spacing between the parallel per-VLAN lines of one link (closer reads as a shimmer)
 const SPARK_W = 44, SPARK_H = 12;
@@ -1560,11 +1561,12 @@ class OvCirrusNetworkMap extends HTMLElement {
     let mid = 0;
     for (let n = root; n; n = this._colKids(n)[0]?.c) mid = Math.max(mid, this._colLabelRows(n) * LABEL_ROW + (n._ch || CHIP_H) / 2);
     place(root, COL_TOP + 20 + mid - (root._ch || CHIP_H) / 2, COL_TOP + 20);
-    // Fit scales to the device columns only: opening an AP adds a client column that scrolls into view instead
-    // of shrinking the whole map. The width runs to the end of the last column holding a device, plus room for
-    // its toggle; the client columns beyond it scroll.
+    // Fit scales to the columns that are always shown (Internet, gateway, switches: nothing has to be opened to
+    // see them). Opening any device, a switch as much as an AP, adds columns that scroll into view instead of
+    // shrinking the whole map. The width runs to the end of the last such column, plus room for its toggle.
     let dev = 0;
     for (const n of out.nodes) if (!CLIENT_KINDS.has(n.kind)) dev = Math.max(dev, n._depth);
+    dev = Math.min(dev, FIT_DEPTH);
     this._colFitW = colX[dev] + colW[dev] + 60;
   }
 
