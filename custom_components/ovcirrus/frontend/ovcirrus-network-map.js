@@ -2596,6 +2596,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       this._reg.err = `Could not load networks and UNPs: ${err?.message || err}`;
     }
     const f = this._reg.form, nets = this._reg.opts?.networks || [];
+    if (!f.current_ip && f.mac) f.current_ip = prefill.current_ip = this._regLookupIp(f.mac);
     if (!f.network_id && prefill.current_ip) f.network_id = nets.find((n) => ipInCidr(prefill.current_ip, n.cidr))?.id || "";
     if (!f.network_id && nets.length === 1) f.network_id = nets[0].id;
     if (!f.ip) f.ip = this._regDefaultIp();
@@ -2606,6 +2607,27 @@ class OvCirrusNetworkMap extends HTMLElement {
 
   _regNet() {
     return (this._reg?.opts?.networks || []).find((n) => n.id === this._reg.form.network_id);
+  }
+
+  // The address a MAC has now, from the IP list (UniFi, ARP, reservations): online entries first.
+  _regLookupIp(mac) {
+    const m = String(mac || "").trim().toUpperCase().replace(/-/g, ":");
+    if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(m)) return "";
+    const rows = (this._sites?.[this._siteIdx]?.ipam?.networks || []).flatMap((n) => n.addresses || []);
+    const hit = rows.filter((a) => (a.mac || "").toUpperCase() === m || (a.reserved_for || "").toUpperCase() === m)
+      .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0))[0];
+    return hit?.ip || "";
+  }
+
+  // Use the device's current address: pick its network and offer that address first.
+  _regUseCurrent(ip) {
+    const f = this._reg.form, nets = this._reg.opts?.networks || [];
+    f.current_ip = ip;
+    const net = nets.find((n) => ipInCidr(ip, n.cidr));
+    if (net) {
+      f.network_id = net.id;
+      f.ip = ip;
+    }
   }
 
   // Keep the device's current address if it is in the chosen network, else the first free one in the pool.
@@ -4144,7 +4166,17 @@ class OvCirrusNetworkMap extends HTMLElement {
         if (!this._reg) return;
         this._reg.form[el.dataset.reg] = el.value;
         this._reg.preview = null; // stale once anything changes
-        if (el.dataset.reg === "network_id") {
+        if (el.dataset.reg === "mac") {
+          const cur = this._regLookupIp(el.value);
+          if (cur && cur !== this._reg.form.current_ip) {
+            this._regUseCurrent(cur);
+            const pos = el.selectionStart;
+            this._render();
+            const box = this.shadowRoot.querySelector('[data-reg="mac"]');
+            box?.focus();
+            box?.setSelectionRange(pos, pos);
+          }
+        } else if (el.dataset.reg === "network_id") {
           this._reg.form.ip = this._regDefaultIp();
           this._render();
         } else if (el.tagName === "SELECT") this._render();
