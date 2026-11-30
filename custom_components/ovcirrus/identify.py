@@ -24,6 +24,7 @@ TYPES: dict[str, tuple[str, str]] = {
     "plug": ("Smart plug", "mdi:power-socket-uk"),
     "light": ("Light", "mdi:lightbulb"),
     "camera": ("Camera", "mdi:cctv"),
+    "nvr": ("Video recorder (NVR)", "mdi:record-rec"),
     "doorbell": ("Doorbell", "mdi:doorbell-video"),
     "appliance": ("Appliance", "mdi:washing-machine"),
     "heatpump": ("Heat pump", "mdi:heat-pump"),
@@ -40,6 +41,8 @@ TYPES: dict[str, tuple[str, str]] = {
     "vacuum": ("Robot vacuum", "mdi:robot-vacuum"),
     "unknown": ("Device", "mdi:devices"),
 }
+
+NVR_NAME = re.compile(r"\b[nd]vr\b|[nd]vr[-_\d]|^[nd]vr|recorder|^ds-(7|9)\d{3}[nh]", re.I)
 
 # Hostname patterns -> (type, brand or None). First match wins; order matters.
 HOST_RULES: list[tuple[re.Pattern, str, str | None]] = [
@@ -64,6 +67,7 @@ HOST_RULES: list[tuple[re.Pattern, str, str | None]] = [
         (r"roku", "tv", "Roku"),
         (r"bravia|lgwebos|webos|samsung-?tv|^tv[-_]|-tv$|shield|tizen|vidaa", "tv", None),
         (r"doorbell|^ring-", "doorbell", None),
+        (r"\b[nd]vr\b|[nd]vr[-_\d]|^[nd]vr|recorder|^ds-(7|9)\d{3}[nh]", "nvr", None),
         (r"cam(era)?[-_\d]|reolink|hikvision|dahua|wyze|eufy|tapo-?c\d", "camera", None),
         (r"^p1\d\dm?$|^p3\d\d|^hs1\d\d|^kp\d|^ep\d\d|tapo|plug|sonoff|shelly-?plug", "plug", None),
         (r"^l\d\d\d|bulb|lamp|light|wled|hue", "light", None),
@@ -91,6 +95,9 @@ VENDOR_TYPES: dict[str, str] = {
     "Raspberry Pi": "server", "Synology": "nas", "QNAP": "nas", "Ubiquiti": "network",
     "Ring": "doorbell", "Roku": "tv", "Sony": "tv", "LG": "tv", "Hisense": "tv", "Nintendo": "console",
     "NIBE": "heatpump", "VELUX": "blinds", "Dyson": "appliance", "iRobot": "vacuum", "Roborock": "vacuum",
+    # CCTV makers: what they put on a network is a camera or a recorder (a recorder is told apart by its name).
+    "Hikvision": "camera", "EZVIZ": "camera", "Dahua": "camera", "Uniview": "camera", "Axis": "camera",
+    "Hanwha Vision": "camera", "Reolink": "camera",
 }
 
 # Companies that make Wi-Fi modules for other brands; their name is not the product brand.
@@ -128,6 +135,13 @@ VENDOR_ALIASES = [
     (r"^Dell", "Dell"),
     (r"^Lenovo", "Lenovo"),
     (r"^ASUSTek", "Asus"),
+    (r"Hikvision", "Hikvision"),
+    (r"Ezviz", "EZVIZ"),
+    (r"Dahua", "Dahua"),
+    (r"Uniview", "Uniview"),
+    (r"^Axis Communications", "Axis"),
+    (r"^Hanwha (Vision|Techwin)|^Samsung Techwin", "Hanwha Vision"),
+    (r"Reolink", "Reolink"),
     (r"^Synology", "Synology"),
     (r"^QNAP", "QNAP"),
     (r"^Ring", "Ring"),
@@ -296,6 +310,7 @@ def identify(
     unifi_vendor: str | None = None,
     override_type: str | None = None,
     profile: dict | None = None,
+    name: str | None = None,
 ) -> Identity:
     ident = Identity(private_mac=is_private_mac(mac))
     vendor = normalise_vendor(oui_vendor) or normalise_vendor(unifi_vendor)
@@ -310,6 +325,13 @@ def identify(
             host_type, host_brand = typ, brand
             ident.sources.append("hostname")
             break
+    # The name given to it (in UniFi or here) counts when the hostname says nothing.
+    if not host_type and name:
+        for pattern, typ, brand in HOST_RULES:
+            if pattern.search(name):
+                host_type, host_brand = typ, brand
+                ident.sources.append("its name")
+                break
 
     cirrus = None
     ctype, cos = (cirrus_type or "").lower(), (cirrus_os or "").lower()
@@ -344,6 +366,11 @@ def identify(
     ident.brand = brand
 
     vendor_type = "iot" if vendor in CHIP_VENDORS else VENDOR_TYPES.get(vendor or "")
+    # A CCTV maker's box named as a recorder is the recorder, not a camera.
+    if vendor_type == "camera" and NVR_NAME.search(f"{host} {name or ''}"):
+        vendor_type = "nvr"
+    if host_type == "camera" and name and NVR_NAME.search(name):
+        host_type = "nvr"
     # A phone hostname beats Cirrus calling it a computer (Cirrus guesses OS from traffic).
     if host_type in ("phone", "tablet", "watch") and cirrus == "laptop":
         cirrus = None

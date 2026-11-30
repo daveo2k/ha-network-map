@@ -909,6 +909,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 unifi_vendor=uc.get("oui"),
                 override_type=override.get("type"),
                 profile=prof,
+                name=override.get("name") or uc.get("name"),
             )
             if uc.get("name"):
                 ident.sources.append("UniFi")
