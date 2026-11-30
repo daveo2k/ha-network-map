@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 
 _LOGGER = logging.getLogger(__name__)
@@ -158,7 +160,11 @@ async def fetch_switch_tables(
     include_arp: bool = True,
 ) -> SwitchTables:
     """Connect to a switch and read MAC (and optionally ARP) tables."""
-    import asyncssh  # imported lazily so HA can load without the package during tests
+    # Imported lazily (HA can load without the package during tests) and in a worker thread: the first import
+    # reads files from disk (crypto libraries), which Home Assistant reports as blocking its event loop.
+    asyncssh = sys.modules.get("asyncssh") or await asyncio.get_running_loop().run_in_executor(
+        None, importlib.import_module, "asyncssh"
+    )
 
     options = {
         "username": username,
