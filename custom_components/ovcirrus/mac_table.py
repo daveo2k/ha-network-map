@@ -156,5 +156,7 @@ async def fetch_switch_tables(
     if include_arp and len(outputs) > 1:
         tables.arp = parse_arp(outputs[1])
     if not tables.macs:
-        raise SshError(f"{host}: no MAC entries parsed from 'show mac-learning'")
+        # Say what the switch sent instead (an authorisation error, a prompt, nothing at all), so it can be fixed.
+        got = " ".join(outputs[0].split())[:240] if outputs and outputs[0].strip() else "nothing"
+        raise SshError(f"{host}: no MAC entries parsed from 'show mac-learning'; the switch replied: {got}")
     return tables
