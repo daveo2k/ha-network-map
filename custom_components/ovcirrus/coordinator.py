@@ -611,8 +611,14 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                         d = float(cur[k]) - float(old[k])
                     except (KeyError, TypeError, ValueError):
                         return None
-                    if d < 0 and wrap and float(old[k]) > 2**31:
+                    if d < 0 and wrap:
+                        # The octet counters are 32-bit: a fall is a wrap (at 5 MB/s they wrap every ~14 minutes,
+                        # so the old value need not be near the top). More than the line rate could carry means
+                        # the counters were reset instead.
                         d += 2**32
+                        line = float(cur.get("ifSpeed") or 0) / 8 * max(dt, 1) * 1.1
+                        if line and d > line:
+                            return None
                     return d if d >= 0 else None
 
                 if dt > 5:
