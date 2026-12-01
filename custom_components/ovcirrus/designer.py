@@ -672,7 +672,9 @@ def _assignment(targets: list[dict], vlan: int | None) -> dict:
 
 
 def _policy_assignment(targets: list[dict]) -> dict:
-    a = _assignment(targets, None)
-    for x in (*a["deviceGroups"], *a["devices"]):
-        x.pop("vlanTunnelMapping", None)
-    return a
+    # Policy lists take siteId on each entry (Cirrus refuses without it) and deviceSN on devices; ARPs take neither.
+    groups = [{"deviceGroupId": t["group_id"], "siteId": t.get("site_id")} for t in targets if t.get("group_id")]
+    devices = [{"deviceMac": t["device_mac"], "deviceSN": t.get("device_sn"), "siteId": t.get("site_id")}
+               for t in targets if t.get("device_mac")]
+    mode = "DEVICE_GROUP_AND_DEVICE" if groups and devices else "DEVICE_GROUP" if groups else "DEVICE_MAC"
+    return {"deviceGroups": groups, "devices": devices, "mode": mode}
