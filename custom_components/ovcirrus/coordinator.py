@@ -1325,6 +1325,11 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
                 steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
                 undo = await self._designer_remove(done)
+                if not all(s["ok"] for s in undo):
+                    # Keep a record of what may be left so the Delete button can finish the clean-up later.
+                    self.store.designed_unps[made["arp"]] = {**done, "partial": True, "design": design,
+                                                             "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                    await self.store.async_save()
                 return {"ok": False, "steps": steps, "undo": undo,
                         "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}"]}
             steps.append({"purpose": q["purpose"], "ok": True})
@@ -1359,22 +1364,32 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         base = f"/ov/v1/organizations/{self.org_id}/network-configuration"
         out: list[dict] = []
 
-        async def step(purpose: str, method: str, path: str, body: dict) -> None:
-            try:
-                await self.client.send(method, path, body)
-                out.append({"purpose": purpose, "ok": True})
-            except Exception as err:  # noqa: BLE001 - keep going: delete as much as possible
-                _LOGGER.warning("Designer: could not %s: %s", purpose.lower(), err)
-                out.append({"purpose": purpose, "ok": False, "error": str(err)})
+        async def step(purpose: str, method: str, path: str, body: dict, *alts: dict) -> None:
+            # alts: other body shapes to try when Cirrus refuses the documented one (seen live: the policy-list
+            # DELETE answers '"data" is required' to the spec's {"ids": [...]}).
+            err: Exception | None = None
+            for b in (body, *alts):
+                try:
+                    await self.client.send(method, path, b)
+                    out.append({"purpose": purpose, "ok": True})
+                    return
+                except Exception as e:  # noqa: BLE001 - keep going: delete as much as possible
+                    err = e
+                    if "HTTP 400" not in str(e):
+                        break
+            _LOGGER.warning("Designer: could not %s: %s", purpose.lower(), err)
+            out.append({"purpose": purpose, "ok": False, "error": str(err)})
 
         if made.get("arp"):
             await step(f"Delete the UNP {made['arp']}", "DELETE", f"{base}/arps", {"names": [made["arp"]]})
         if made.get("list"):
             ids = [i for n, i in map(designer.row_name_id, await self.client.get_policy_lists(self.org_id)) if n == made["list"] and i is not None]
             if ids:
-                await step(f"Delete the policy list {made['list']}", "DELETE", f"{base}/unified-policy-lists", {"ids": [str(i) for i in ids]})
+                sids = [str(i) for i in ids]
+                await step(f"Delete the policy list {made['list']}", "DELETE", f"{base}/unified-policy-lists",
+                           {"ids": sids}, {"data": {"ids": sids}}, {"data": sids})
             else:
-                out.append({"purpose": f"Delete the policy list {made['list']}", "ok": False, "error": "not found in Cirrus"})
+                out.append({"purpose": f"Policy list {made['list']} is already gone from Cirrus", "ok": True})
         if made.get("policies"):
             want = set(made["policies"])
             ids = [i for n, i in map(designer.row_name_id, await self.client.get_unified_policies(self.org_id)) if n in want and i is not None]
@@ -1382,7 +1397,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 await step(f"Delete {len(ids)} switch rule{'s' if len(ids) > 1 else ''}", "DELETE", f"{base}/unified-policies",
                            {"ids": [int(i) if str(i).isdigit() else i for i in ids]})
             if len(ids) < len(want):
-                out.append({"purpose": "Delete switch rules", "ok": False, "error": f"{len(want) - len(ids)} of {len(want)} not found in Cirrus"})
+                out.append({"purpose": f"{len(want) - len(ids)} of {len(want)} switch rules were already gone from Cirrus", "ok": True})
         if made.get("ports"):
             out.append({"purpose": f"Kept service port{'s' if len(made['ports']) > 1 else ''} {', '.join(made['ports'])} (harmless, may be shared)", "ok": True})
         return out

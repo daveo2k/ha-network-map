@@ -520,7 +520,12 @@ def build_preview(design: dict, ctx: dict) -> dict:
                          "body": {"policyList": {"name": plist, "policies": [p["policy"]["name"] for p in policies]}, "assignment": pa}})
     # Matches the "Test" UNP built by hand: an existing list referenced by name with its policy names.
     arp = {"arpName": name, "useExistingPolicyList": bool(policies), "useExistingAclAndQos": False,
-           "useExistingLocationPolicy": True, "useExistingPeriodPolicy": True}
+           "useExistingLocationPolicy": True, "useExistingPeriodPolicy": True, "mappingType": "Vlan",
+           # Cirrus requires these even when unused; all set to "off", as a new UNP in the web app starts.
+           "walledGarden": {"allowDomains": [], "socialLoginVendor": []},
+           "clientSessionLogging": {"clientSessionLoggingStatus": False, "loggingLevel": "NONE"},
+           "authFlag": False, "mobileTag": False, "redirectStatus": False, "dhcpOption82Status": False,
+           "childStatus": False, "clientIsolationAllowedList": []}
     if policies:
         arp["policyList"] = {"name": plist, "policies": [p["policy"]["name"] for p in policies]}
     requests.append({"method": "POST", "path": f"{base}/arps", "purpose": "Create the UNP (Access Role Profile) and map its VLAN on each target",
