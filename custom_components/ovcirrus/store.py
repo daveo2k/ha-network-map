@@ -29,6 +29,7 @@ class EntryStore:
         self.photos: dict[str, dict] = {}  # MAC or manual-device id -> {"file", "v"} (your picture of it)
         self.baseline_done = False
         self.alerts_seen: list[str] | None = None  # Cirrus alert ids already announced (None: never read)
+        self.designed_unps: dict[str, dict] = {}  # UNPs the designer created in Cirrus: name -> what it created
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
@@ -42,6 +43,7 @@ class EntryStore:
         self.photos = data.get("photos", {})
         self.baseline_done = data.get("baseline_done", False)
         self.alerts_seen = data.get("alerts_seen")
+        self.designed_unps = data.get("designed_unps", {})
 
     def _data(self) -> dict:
         return {
@@ -55,6 +57,7 @@ class EntryStore:
             "photos": self.photos,
             "baseline_done": self.baseline_done,
             "alerts_seen": self.alerts_seen,
+            "designed_unps": self.designed_unps,
         }
 
     def schedule_save(self) -> None:

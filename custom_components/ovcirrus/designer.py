@@ -512,7 +512,6 @@ def build_preview(design: dict, ctx: dict) -> dict:
         arp["policyList"] = {"name": plist, "policies": [p["policy"]["name"] for p in policies]}
     requests.append({"method": "POST", "path": f"{base}/arps", "purpose": "Create the UNP (Access Role Profile) and map its VLAN on each target",
                      "body": {"arp": arp, "assignment": assignment}})
-    notes.append("Request shapes are checked against a UNP, policy list and policies built by hand in Cirrus; the POST bodies themselves are untested until a write step exists.")
     notes.append("Changes reach the switches at their next rediscovery, which can take up to an hour.")
     return {
         "ok": not errors,
@@ -525,6 +524,32 @@ def build_preview(design: dict, ctx: dict) -> dict:
         "rule_precedence": rule_prec,
         "requests": requests if not errors else [],
     }
+
+
+def created_names(preview: dict) -> dict:
+    """What a preview's requests create, by name: {arp, list, policies, ports}."""
+    out: dict[str, Any] = {"arp": None, "list": None, "policies": [], "ports": []}
+    for q in preview.get("requests") or []:
+        b = q.get("body") or {}
+        if "arp" in b:
+            out["arp"] = b["arp"].get("arpName")
+        elif "policyList" in b:
+            out["list"] = b["policyList"].get("name")
+        elif "policy" in b:
+            out["policies"].append(b["policy"].get("name"))
+        elif q["path"].endswith("/service-ports"):
+            out["ports"].append(b.get("name"))
+    return out
+
+
+def row_name_id(row: Any) -> tuple[str | None, Any]:
+    """(name, id) of a unified policy or policy list row, flat or wrapped in {policy:{}} / {policyList:{}}."""
+    if not isinstance(row, dict):
+        return None, None
+    obj = row.get("policy") or row.get("policyList") or row
+    if not isinstance(obj, dict):
+        obj = row
+    return obj.get("name") or row.get("name"), obj.get("id", row.get("id"))
 
 
 def _dest_nets(rule: dict, gw_ip: str | None, ha_ip: str | None, nets: dict) -> list | str | None:

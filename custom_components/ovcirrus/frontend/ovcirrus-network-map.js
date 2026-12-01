@@ -2945,10 +2945,27 @@ class OvCirrusNetworkMap extends HTMLElement {
                 <details><summary>Request</summary><pre>${esc(q.method)} ${esc(q.path)}\n${esc(JSON.stringify(q.body, null, 2))}</pre></details></li>`)
             .join("")}</ol>` : ""}
           ${pv.notes.length ? `<ul class="regnotes">${pv.notes.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
+          ${pv.ok && pv.requests.length && !d.applyRes ? `<div class="row"><button type="button" class="act" data-desapply ${d.applying ? "disabled" : ""} title="Send these ${pv.requests.length} requests to Cirrus. You confirm first; if Cirrus refuses one, what was already created is deleted again.">${d.applying ? "Creating in Cirrus…" : `Create in Cirrus (${pv.requests.length} request${pv.requests.length > 1 ? "s" : ""})`}</button></div>` : ""}
         </div>`
       : "";
-    return `<section class="regpanel"><div class="reghead"><b>Design a UNP</b><span class="pill">Preview only</span>
-        <span class="muted">Nothing is created in Cirrus: this shows exactly what it would take.</span>
+    const ar = d.applyRes;
+    const stepList = (steps) => `<ol class="regsteps">${steps.map((x) => `<li><div class="rshead"><ha-icon icon="${x.ok ? "mdi:check-circle-outline" : "mdi:alert-circle-outline"}"></ha-icon>${esc(x.purpose)}${x.error ? ` <span style="color:var(--error-color,#db4437)">${esc(x.error)}</span>` : ""}</div></li>`).join("")}</ol>`;
+    const applied = ar
+      ? `<div class="regresult"><div class="regmsgs ${ar.ok ? "" : "bad"}"><b>${ar.ok ? `Created ${esc(ar.name)} in Cirrus.` : ar.deleted ? "Delete" : "Not created."}</b>
+          ${ar.errors?.length ? `<ul>${ar.errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
+          ${ar.ok && !ar.deleted ? `<div class="muted">It reaches the switches at their next rediscovery (up to an hour). Check it in Cirrus under Configure › Auth &amp; Automation › Access Profiles.</div>` : ""}</div>
+          ${ar.steps?.length ? stepList(ar.steps) : ""}
+          ${ar.undo?.length ? `<div class="sublabel">Undone</div>${stepList(ar.undo)}` : ""}</div>`
+      : "";
+    const made = d.opts?.created || [];
+    const madeList = made.length
+      ? `<div class="destargets"><div class="sublabel">UNPs created with this designer</div>${made
+          .map((m) => `<div class="row"><b>${esc(m.name)}</b> <span class="muted">${esc((m.created || "").replace("T", " ").slice(0, 16))} · ${m.rules} switch rule${m.rules === 1 ? "" : "s"}</span>
+            <button type="button" class="act ghost" data-desdelete="${esc(m.name)}" ${d.applying ? "disabled" : ""} title="Delete this UNP, its policy list and its switch rules from Cirrus">Delete from Cirrus</button></div>`)
+          .join("")}</div>`
+      : "";
+    return `<section class="regpanel"><div class="reghead"><b>Design a UNP</b><span class="pill">Writes to Cirrus</span>
+        <span class="muted">Preview shows exactly what it takes; nothing is sent to Cirrus until you press Create and confirm.</span>
         <button class="act ghost" data-desclose>Close</button></div>
       ${d.err ? `<div class="formerr">${esc(d.err)}</div>` : ""}
       <form class="regform" data-desform>
@@ -2963,7 +2980,50 @@ class OvCirrusNetworkMap extends HTMLElement {
           <label class="check desdeny" title="Switches allow anything no rule matches. With this on, a last rule blocks everything your rules don't allow, like a firewall's implicit deny."><input type="checkbox" data-desdeny ${f.default_deny !== false ? "checked" : ""}> Block everything else (like a firewall's implicit deny)</label>
           <div class="row"><button type="button" class="act ghost" data-desadd>Add rule</button>${findHtml}</div></div>
         <div class="row"><button class="act" type="submit" ${d.busy ? "disabled" : ""}>${d.busy ? "Checking…" : "Preview"}</button></div>
-      </form>${result}</section>`;
+      </form>${result}${applied}${madeList}</section>`;
+  }
+
+  async _desApply() {
+    const d = this._des, site = this._sites?.[this._siteIdx], pv = d?.preview;
+    if (!site || !pv?.ok) return;
+    const name = d.form.name;
+    const ok = window.confirm(`Create the UNP "${name}" in Cirrus?\n\n${pv.requests.length} requests: ${pv.policy_count} switch rule(s), ${pv.policy_count ? "1 policy list, " : ""}the UNP and its assignments.\nThe switches pick it up at their next rediscovery (up to an hour).`);
+    if (!ok) return;
+    d.applying = true;
+    this._render();
+    try {
+      d.applyRes = await this._hass.callWS({ type: "ovcirrus/unp_design_apply", entry_id: site.entry_id, design: this._desDesign(), confirm: name });
+    } catch (err) {
+      d.applyRes = { ok: false, errors: [`${err?.message || err}`], steps: [] };
+    }
+    await this._desReload(site);
+    d.applying = false;
+    this._render();
+  }
+
+  async _desDelete(name) {
+    const d = this._des, site = this._sites?.[this._siteIdx];
+    if (!site || !d) return;
+    if (!window.confirm(`Delete the UNP "${name}" from Cirrus, with its policy list and switch rules?`)) return;
+    d.applying = true;
+    this._render();
+    try {
+      const res = await this._hass.callWS({ type: "ovcirrus/unp_design_delete", entry_id: site.entry_id, name });
+      d.applyRes = { ...res, deleted: true, errors: res.ok ? [`Deleted ${name} from Cirrus.`] : res.errors };
+    } catch (err) {
+      d.applyRes = { ok: false, deleted: true, errors: [`${err?.message || err}`], steps: [] };
+    }
+    await this._desReload(site);
+    d.applying = false;
+    this._render();
+  }
+
+  async _desReload(site) {
+    try {
+      this._des.opts = await this._hass.callWS({ type: "ovcirrus/unp_design_options", entry_id: site.entry_id });
+    } catch (err) {
+      /* keep the old options */
+    }
   }
 
   _desDesign() {
@@ -3029,6 +3089,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     if (!d) return;
     const dirty = () => {
       d.preview = null;
+      d.applyRes = null;
       d.numbers = null;
       this._render();
       this._desNumber();
@@ -3039,8 +3100,11 @@ class OvCirrusNetworkMap extends HTMLElement {
     });
     root.querySelector("[data-desform]")?.addEventListener("submit", (ev) => {
       ev.preventDefault();
+      d.applyRes = null;
       this._desPreview();
     });
+    root.querySelector("[data-desapply]")?.addEventListener("click", () => this._desApply());
+    root.querySelectorAll("[data-desdelete]").forEach((b) => b.addEventListener("click", () => this._desDelete(b.dataset.desdelete)));
     root.querySelector("[data-des='name']")?.addEventListener("change", (ev) => {
       d.form.name = ev.target.value.trim();
       dirty();
@@ -3195,7 +3259,7 @@ class OvCirrusNetworkMap extends HTMLElement {
           ].filter(Boolean).map((x) => `<div>${x}</div>`).join("")}</td></tr>`
       )
       .join("");
-    const unpSection = `${this._des ? this._desPanel() : ""}<section class="net"><div class="nethead static"><ha-icon icon="mdi:badge-account-outline"></ha-icon><b>UNPs (Cirrus access roles)</b><span class="muted">${unps.length} profile${unps.length === 1 ? "" : "s"}</span>${this._isAdmin && !this._des ? `<button class="act" data-desopen title="Design a new UNP with access rules and see what Cirrus would need (preview only)">Design a UNP</button>` : ""}</div>
+    const unpSection = `${this._des ? this._desPanel() : ""}<section class="net"><div class="nethead static"><ha-icon icon="mdi:badge-account-outline"></ha-icon><b>UNPs (Cirrus access roles)</b><span class="muted">${unps.length} profile${unps.length === 1 ? "" : "s"}</span>${this._isAdmin && !this._des ? `<button class="act" data-desopen title="Design a new UNP with access rules, preview what Cirrus needs, then create it">Design a UNP</button>` : ""}</div>
       ${unps.length && !anyRules ? `<div class="fwnote">None of these UNPs has Cirrus access rules (a policy list): each one only picks the VLAN a device lands on. What that VLAN can reach is decided by the gateway's firewall below. Click a zone to see its rules.</div>` : ""}
       ${nBuiltin ? `<div class="fwnote"><label class="check"><input type="checkbox" data-unpbuiltin ${this._unpBuiltin ? "checked" : ""}> Show Cirrus's ${nBuiltin} built-in profiles (devProf…, default…)</label></div>` : ""}
       ${unps.length ? `<table class="iptable fwtable"><thead><tr><th>UNP</th><th>Assigned to · VLAN</th><th>VLAN → network · zone</th><th class="num">Online</th><th>Other settings</th></tr></thead><tbody>${unpRows}</tbody></table>` : `<div class="empty">${esc(site?.access_error || "No UNPs from Cirrus.")}</div>`}</section>`;
@@ -3307,7 +3371,7 @@ class OvCirrusNetworkMap extends HTMLElement {
             .map((f) => `<tr class="${f.enabled ? "" : "off"}"><td>${esc(f.name)}</td><td class="mono">${esc(f.wan_port)}</td><td class="mono">${esc(f.to)}</td><td>${esc(f.protocol)}</td><td>${esc(f.from)}</td></tr>`)
             .join("")}</tbody></table>`
         : "");
-    return `<div class="listbar"><span class="muted">Read-only: nothing here changes Cirrus or the gateway. UNPs from Cirrus; firewall from the UniFi gateway (refreshed every 5 minutes).</span></div>
+    return `<div class="listbar"><span class="muted">Nothing here changes Cirrus or the gateway except the UNP designer's Create and Delete, which ask first. UNPs from Cirrus; firewall from the UniFi gateway (refreshed every 5 minutes).</span></div>
       ${unpSection}${ssidSection}
       <section class="net"><div class="nethead static"><ha-icon icon="mdi:wall-fire"></ha-icon><b>Gateway firewall</b><span class="muted">${fw.model === "zones" ? `zone-based · ${zones.length} zones · ${(fw.policies || []).filter((p) => !p.predefined).length} custom rules` : fw.model === "legacy" ? "rule sets" : ""}</span></div>
         ${errLine}<div class="fwbody">${fwBody}${extra}</div></section>`;

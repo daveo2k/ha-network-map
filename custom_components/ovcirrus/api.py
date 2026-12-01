@@ -114,14 +114,17 @@ class CirrusClient:
         raise CirrusApiError(f"{path}: retry exhausted")
 
     async def _put(self, path: str, body: dict) -> Any:
-        """PUT a change. A 403 means the application's user may not make it (CirrusForbiddenError), never reauth
-        in a loop: one retry after a fresh token, as for reads."""
+        return await self.send("PUT", path, body)
+
+    async def send(self, method: str, path: str, body: dict) -> Any:
+        """Send a change (POST, PUT or DELETE with a JSON body). A 403 means the application's user may not make
+        it (CirrusForbiddenError), never reauth in a loop: one retry after a fresh token, as for reads."""
         if not self._token or time.monotonic() > self._token_expiry:
             await self.authenticate()
         for attempt in (1, 2):
             try:
-                async with self._session.put(
-                    f"{self._base}{path}", json=body, headers=self._headers, timeout=TIMEOUT
+                async with self._session.request(
+                    method, f"{self._base}{path}", json=body, headers=self._headers, timeout=TIMEOUT
                 ) as resp:
                     data = await _read_json(resp)
                     if resp.status == 401 and attempt == 1:
@@ -351,6 +354,12 @@ class CirrusClient:
         return await self._get(
             f"/ov/v1/organizations/{org_id}/network-configuration/arps/id/{arp_id}", optional=True
         ) or {}
+
+    async def get_unified_policies(self, org_id: str) -> list[dict]:
+        return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/unified-policies/all", optional=True) or []
+
+    async def get_policy_lists(self, org_id: str) -> list[dict]:
+        return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/unified-policy-lists/all", optional=True) or []
 
     async def get_auth_sessions(self, org_id: str) -> list[dict]:
         """Current UPAM authentication sessions: MAC, final Access Role Profile, VLAN, policy, NAS."""

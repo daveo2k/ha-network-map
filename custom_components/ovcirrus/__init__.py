@@ -133,6 +133,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_options)
     websocket_api.async_register_command(hass, ws_unp_design_preview)
     websocket_api.async_register_command(hass, ws_service_search)
+    websocket_api.async_register_command(hass, ws_unp_design_apply)
+    websocket_api.async_register_command(hass, ws_unp_design_delete)
     _register_services(hass)
     return True
 
@@ -866,3 +868,35 @@ async def ws_service_search(hass: HomeAssistant, connection: websocket_api.Activ
         connection.send_error(msg["id"], "not_found", "Unknown entry")
         return
     connection.send_result(msg["id"], await coordinator.async_service_search(msg["query"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/unp_design_apply", vol.Required("entry_id"): str, vol.Required("design"): dict,
+     vol.Required("confirm"): str}
+)
+@websocket_api.async_response
+async def ws_unp_design_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Create the designed UNP in Cirrus (a write). `confirm` must repeat the UNP's name."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    if msg["confirm"] != str(msg["design"].get("name") or ""):
+        connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
+        return
+    connection.send_result(msg["id"], await coordinator.async_designer_apply(msg["design"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/unp_design_delete", vol.Required("entry_id"): str, vol.Required("name"): str}
+)
+@websocket_api.async_response
+async def ws_unp_design_delete(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Delete a UNP this designer created (with its policy list and policies) from Cirrus (a write)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    connection.send_result(msg["id"], await coordinator.async_designer_delete(msg["name"]))

@@ -9,7 +9,7 @@ import logging
 import pathlib
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -1295,10 +1295,97 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         ctx = await self._designer_ctx()
         return {**{k: v for k, v in ctx.items() if k not in ("iana", "org_id", "service_ports")},
                 "services": designer.catalogue(ctx["service_ports"]),
-                "templates": designer.TEMPLATES, "dest_kinds": designer.DEST_KINDS}
+                "templates": designer.TEMPLATES, "dest_kinds": designer.DEST_KINDS,
+                "created": [{"name": n, "created": r.get("created"), "rules": len(r.get("policies") or [])}
+                            for n, r in self.store.designed_unps.items()]}
 
     async def async_designer_preview(self, design: dict) -> dict:
         return designer.build_preview(design, await self._designer_ctx())
+
+    async def async_designer_apply(self, design: dict) -> dict:
+        """Create the designed UNP in Cirrus: service ports, policies, the policy list, then the UNP. The requests
+        are rebuilt here from the design (never taken from the browser). If Cirrus refuses one, everything this
+        call already created is deleted again, newest first."""
+        pv = designer.build_preview(design, await self._designer_ctx())
+        if not pv["ok"]:
+            return {"ok": False, "errors": pv["errors"], "steps": []}
+        made = designer.created_names(pv)
+        pols, lists = await asyncio.gather(self.client.get_unified_policies(self.org_id), self.client.get_policy_lists(self.org_id))
+        taken = {designer.row_name_id(r)[0] for r in [*pols, *lists]}
+        clash = [n for n in [made["list"], *made["policies"]] if n and n in taken]
+        if clash:
+            return {"ok": False, "steps": [], "errors": [f"Cirrus already has a policy or list called {', '.join(clash)}; pick another UNP name."]}
+        steps: list[dict] = []
+        done = {"arp": None, "list": None, "policies": [], "ports": []}
+        for q in pv["requests"]:
+            body = q["body"]
+            try:
+                await self.client.send(q["method"], q["path"], body)
+            except Exception as err:  # noqa: BLE001 - report it and undo what this call created
+                _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
+                steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
+                undo = await self._designer_remove(done)
+                return {"ok": False, "steps": steps, "undo": undo,
+                        "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}"]}
+            steps.append({"purpose": q["purpose"], "ok": True})
+            if "arp" in body:
+                done["arp"] = made["arp"]
+            elif "policyList" in body:
+                done["list"] = made["list"]
+            elif "policy" in body:
+                done["policies"].append(body["policy"]["name"])
+            else:
+                done["ports"].append(body.get("name"))
+        self.store.designed_unps[made["arp"]] = {**done, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "design": design}
+        await self.store.async_save()
+        await self.async_request_refresh()
+        return {"ok": True, "steps": steps, "errors": [], "name": made["arp"]}
+
+    async def async_designer_delete(self, name: str) -> dict:
+        """Delete a UNP the designer created, with its policy list and policies (only ones made here)."""
+        rec = self.store.designed_unps.get(name)
+        if not rec:
+            return {"ok": False, "steps": [], "errors": [f"{name} wasn't created by this designer, so it isn't deleted from here."]}
+        undo = await self._designer_remove(rec)
+        if all(s["ok"] for s in undo):
+            self.store.designed_unps.pop(name, None)
+            await self.store.async_save()
+        await self.async_request_refresh()
+        return {"ok": all(s["ok"] for s in undo), "steps": undo, "errors": [s["error"] for s in undo if not s["ok"]]}
+
+    async def _designer_remove(self, made: dict) -> list[dict]:
+        """Delete the UNP, then its list, then its policies (the order they depend on each other). Service ports
+        are left: they are only names for port numbers, and other rules in Cirrus may use them."""
+        base = f"/ov/v1/organizations/{self.org_id}/network-configuration"
+        out: list[dict] = []
+
+        async def step(purpose: str, method: str, path: str, body: dict) -> None:
+            try:
+                await self.client.send(method, path, body)
+                out.append({"purpose": purpose, "ok": True})
+            except Exception as err:  # noqa: BLE001 - keep going: delete as much as possible
+                _LOGGER.warning("Designer: could not %s: %s", purpose.lower(), err)
+                out.append({"purpose": purpose, "ok": False, "error": str(err)})
+
+        if made.get("arp"):
+            await step(f"Delete the UNP {made['arp']}", "DELETE", f"{base}/arps", {"names": [made["arp"]]})
+        if made.get("list"):
+            ids = [i for n, i in map(designer.row_name_id, await self.client.get_policy_lists(self.org_id)) if n == made["list"] and i is not None]
+            if ids:
+                await step(f"Delete the policy list {made['list']}", "DELETE", f"{base}/unified-policy-lists", {"ids": [str(i) for i in ids]})
+            else:
+                out.append({"purpose": f"Delete the policy list {made['list']}", "ok": False, "error": "not found in Cirrus"})
+        if made.get("policies"):
+            want = set(made["policies"])
+            ids = [i for n, i in map(designer.row_name_id, await self.client.get_unified_policies(self.org_id)) if n in want and i is not None]
+            if ids:
+                await step(f"Delete {len(ids)} switch rule{'s' if len(ids) > 1 else ''}", "DELETE", f"{base}/unified-policies",
+                           {"ids": [int(i) if str(i).isdigit() else i for i in ids]})
+            if len(ids) < len(want):
+                out.append({"purpose": "Delete switch rules", "ok": False, "error": f"{len(want) - len(ids)} of {len(want)} not found in Cirrus"})
+        if made.get("ports"):
+            out.append({"purpose": f"Kept service port{'s' if len(made['ports']) > 1 else ''} {', '.join(made['ports'])} (harmless, may be shared)", "ok": True})
+        return out
 
     async def async_service_search(self, query: str) -> list[dict]:
         ports = await self._service_ports()
