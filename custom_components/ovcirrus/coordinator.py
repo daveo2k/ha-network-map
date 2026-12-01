@@ -1387,7 +1387,10 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             _LOGGER.warning("Designer: could not %s: %s", purpose.lower(), err)
             out.append({"purpose": purpose, "ok": False, "error": str(err)})
 
-        if made.get("arp"):
+        arps = await self.client.get_access_role_profiles(self.org_id) if made.get("arp") else []
+        if made.get("arp") and not any(isinstance(a, dict) and (a.get("arpName") or a.get("name")) == made["arp"] for a in arps):
+            out.append({"purpose": f"UNP {made['arp']} is already gone from Cirrus", "ok": True})
+        elif made.get("arp"):
             await step(f"Delete the UNP {made['arp']}", "DELETE", f"{base}/arps", {"names": [made["arp"]]})
         if made.get("list"):
             rows = [r for r in await self.client.get_policy_lists(self.org_id) if designer.row_name_id(r)[0] == made["list"]]

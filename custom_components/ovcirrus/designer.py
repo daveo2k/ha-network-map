@@ -352,8 +352,8 @@ def build_preview(design: dict, ctx: dict) -> dict:
     except (TypeError, ValueError):
         errors.append("The VLAN must be a number.")
         vlan = None
-    if vlan is not None and not 1 <= vlan <= 4094:
-        errors.append("The VLAN must be between 1 and 4094.")
+    if vlan is not None and not 2 <= vlan <= 4090:
+        errors.append("The VLAN must be between 2 and 4090 (the range Cirrus accepts for a UNP).")
     # Several networks can share a VLAN number (an ISP's WAN VLAN, say): prefer the one with a private subnet.
     cands = [n for n in nets.values() if vlan and n.get("vlan") == vlan]
     cands.sort(key=lambda n: (not ipaddress.IPv4Network(n["cidr"]).is_private if n.get("cidr") else True, not n.get("gateway")))
@@ -445,9 +445,13 @@ def build_preview(design: dict, ctx: dict) -> dict:
                 for proto, rng in combos:
                     policies.append(_policy(name, len(policies) + 1, svc, proto, rng, "Drop", ipaddress.IPv4Network(net),
                                             f"rule {i}: keep {_svc_label(svc)} off local addresses"))
-        for _lbl, net in dests:
+        for lbl, net in dests:
             for proto, rng in combos:
-                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, f"rule {i}"))
+                # Say which part of the rule this is, so a rule split over TCP and UDP doesn't show as "rule 2" twice.
+                rtxt = (f"{rng[0]}" if rng[0] == rng[1] else f"{rng[0]}-{rng[1]}") if isinstance(rng, tuple) and len(ranges) > 1 else ""
+                part = " ".join(x for x in ((proto or "") if len(protos) > 1 else "", rtxt) if x) if len(combos) > 1 else ""
+                why = f"rule {i}: {'allow' if action == 'Accept' else 'block'} {_svc_label(svc)} to {lbl}" + (f" ({part})" if part else "")
+                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, why))
 
     warnings.extend(_shadowed(rules, gw_ip, ha_ip, nets, iana, extra))
     ends_blocked = bool(rules) and _is_block_all(rules[-1])
