@@ -1343,6 +1343,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 done["ports"].append(body.get("name"))
         self.store.designed_unps[made["arp"]] = {**done, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "design": design}
         await self.store.async_save()
+        self._topology_at = 0.0  # UNPs are re-read with the topology; without this the designer sees the old list
         await self.async_request_refresh()
         return {"ok": True, "steps": steps, "errors": [], "name": made["arp"]}
 
@@ -1362,6 +1363,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if all(s["ok"] for s in undo):
             self.store.designed_unps.pop(name, None)
             await self.store.async_save()
+        self._topology_at = 0.0  # UNPs are re-read with the topology; without this the designer sees the old list
         await self.async_request_refresh()
         return {"ok": all(s["ok"] for s in undo), "steps": undo, "errors": [s["error"] for s in undo if not s["ok"]]}
 
