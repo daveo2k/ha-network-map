@@ -2911,8 +2911,8 @@ class OvCirrusNetworkMap extends HTMLElement {
                  <input data-desrule="${i}" data-desk="ports" class="mono" placeholder="e.g. 3306 or 8000-8100" value="${esc(r.custom?.ports || "")}">
                  <input data-desrule="${i}" data-desk="cname" placeholder="Name (optional)" value="${esc(r.custom?.name || "")}"></div>`
               : ""
-          }</td>
-          <td>${destSelect(r, i)}${r.dest?.kind === "cidr" ? `<div class="desinline"><input data-desrule="${i}" data-desk="cidr" class="mono" placeholder="192.168.1.10 or 10.0.0.0/8" value="${esc(r.dest.cidr || "")}"></div>` : ""}</td>
+          }<div class="desinline"><input data-desrule="${i}" data-desk="rname" maxlength="14" placeholder="Rule name (auto: to-service)" title="Names the switch rules in Cirrus, after the UNP name and number (22 characters in all)" value="${esc(r.name || "")}"></div></td>
+          <td>${destSelect(r, i)}${r.dest?.kind === "cidr" ? `<div class="desinline"><input data-desrule="${i}" data-desk="cidr" class="mono" placeholder="192.168.1.10 or 10.0.0.0/8" value="${esc(r.dest.cidr || "")}"><input data-desrule="${i}" data-desk="dlabel" maxlength="12" placeholder="Label, e.g. NVR" value="${esc(r.dest.label || "")}"></div>` : ""}</td>
           <td class="desbtns"><button type="button" class="act ghost" data-desmove="${i}:-1" ${i ? "" : "disabled"} title="Move up">↑</button><button type="button" class="act ghost" data-desmove="${i}:1" ${i < f.rules.length - 1 ? "" : "disabled"} title="Move down">↓</button><button type="button" class="act ghost" data-desdel="${i}" title="Remove">✕</button></td></tr>`
       )
       .join("");
@@ -3145,7 +3145,9 @@ class OvCirrusNetworkMap extends HTMLElement {
         else if (k === "ports") r.custom.ports = v.trim();
         else if (k === "cname") r.custom.name = v.trim();
         else if (k === "dest") r.dest = v.startsWith("network:") ? { kind: "network", network_id: v.slice(8) } : { kind: v, cidr: r.dest?.cidr };
-        else if (k === "cidr") r.dest = { kind: "cidr", cidr: v.trim() };
+        else if (k === "cidr") r.dest = { kind: "cidr", cidr: v.trim(), label: r.dest?.label };
+        else if (k === "dlabel") r.dest = { ...r.dest, label: v.trim() || undefined };
+        else if (k === "rname") r.name = v.trim() || undefined;
         d.form.template = "";
         dirty();
       })

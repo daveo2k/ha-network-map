@@ -315,6 +315,21 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:12] or "rule"
 
 
+def _dest_token(kind: str, dest: dict, nets: dict) -> str:
+    """Short destination word for policy names, so 'CCTV-05-NVR-any' reads as 'to the NVR, anything'."""
+    if dest.get("label"):
+        return _slug(str(dest["label"]))
+    if kind == "network":
+        return _slug((nets.get(dest.get("network_id")) or {}).get("name") or "net")
+    if kind == "cidr":
+        try:
+            net = ipaddress.IPv4Network(str(dest.get("cidr") or "").strip(), strict=False)
+        except ValueError:
+            return "net"
+        return f"ip{str(net.network_address).split('.')[-1]}" if net.prefixlen == 32 else "net"
+    return {"any": "any", "internet": "inet", "local": "lan", "gateway": "gw", "ha": "HA"}.get(kind, _slug(kind))
+
+
 def _mask(net: ipaddress.IPv4Network) -> tuple[str, str]:
     return str(net.network_address), str(net.netmask)
 
@@ -434,7 +449,18 @@ def build_preview(design: dict, ctx: dict) -> dict:
                 continue
             dests = [(str(net), net)]
             label = str(net)
+        if dest.get("label"):
+            label = f"{dest['label']} ({label})"
         summary.append(f"{i}. {'Allow' if action == 'Accept' else 'Block'} {_svc_label(svc)} to {label}")
+        # Policy names read destination then service ('NVR-any', 'gw-dns-udp'); a rule's own name replaces both.
+        svc_tok = _slug(svc["name"] if svc["id"] == "custom" and svc["name"] else svc["id"].replace("iana:", "p"))
+        own = _slug(str(rule.get("name") or "").strip()) if str(rule.get("name") or "").strip() else ""
+        split = svc["proto"] == "TCP/UDP"
+
+        def tail(proto, dtok=None, own=own, svc_tok=svc_tok, kind=kind, dest=dest, split=split):
+            dw = dtok or _dest_token(kind, dest, nets)
+            words = (own,) if own else (dw,) if dw.lower() == svc_tok.lower() else (dw, svc_tok)  # 'NTP', not 'NTP-ntp'
+            return "-".join(x for x in (*words, (proto or "").lower() if split else "") if x)
         protos = ["TCP", "UDP"] if svc["proto"] == "TCP/UDP" else [svc["proto"]] if svc["proto"] else [None]
         ranges = (_ports(svc["ports"]) or [None]) if svc["proto"] in ("TCP", "UDP", "TCP/UDP") else [None]
         combos = [(p, r) for p in protos for r in ranges]  # a condition holds one protocol and one port range
@@ -444,14 +470,15 @@ def build_preview(design: dict, ctx: dict) -> dict:
             for net in PRIVATE_RANGES:
                 for proto, rng in combos:
                     policies.append(_policy(name, len(policies) + 1, svc, proto, rng, "Drop", ipaddress.IPv4Network(net),
-                                            f"rule {i}: keep {_svc_label(svc)} off local addresses"))
+                                            f"rule {i}: keep {_svc_label(svc)} off local addresses",
+                                            ("no-" + tail(proto)) if own else tail(proto, "lan")))
         for lbl, net in dests:
             for proto, rng in combos:
                 # Say which part of the rule this is, so a rule split over TCP and UDP doesn't show as "rule 2" twice.
                 rtxt = (f"{rng[0]}" if rng[0] == rng[1] else f"{rng[0]}-{rng[1]}") if isinstance(rng, tuple) and len(ranges) > 1 else ""
                 part = " ".join(x for x in ((proto or "") if len(protos) > 1 else "", rtxt) if x) if len(combos) > 1 else ""
                 why = f"rule {i}: {'allow' if action == 'Accept' else 'block'} {_svc_label(svc)} to {lbl}" + (f" ({part})" if part else "")
-                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, why))
+                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, why, tail(proto)))
 
     warnings.extend(_shadowed(rules, gw_ip, ha_ip, nets, iana, extra))
     ends_blocked = bool(rules) and _is_block_all(rules[-1])
@@ -463,7 +490,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
     elif default_deny and not ends_blocked:
         # Like a firewall's implicit deny: switches allow unmatched traffic, so the deny has to be a real last rule.
         any_svc = {"id": "custom", "name": "deny all", "proto": "", "ports": ""}
-        policies.append(_policy(name, len(policies) + 1, any_svc, None, None, "Drop", None, "block everything else (implicit deny)"))
+        policies.append(_policy(name, len(policies) + 1, any_svc, None, None, "Drop", None, "block everything else (implicit deny)", "deny-all"))
         summary.append(f"{len(rules) + 1}. Then block everything else (implicit deny)")
     elif not default_deny and not ends_blocked:
         notes.append("Anything not matched by a rule is allowed (the switches' default). Turn on 'Block everything else' for an allow-list.")
@@ -641,7 +668,7 @@ def _shadowed(rules: list[dict], gw_ip, ha_ip, nets: dict, iana: dict, extra: di
 
 
 def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int] | None, action: str,
-            dst: ipaddress.IPv4Network | None, why: str) -> dict:
+            dst: ipaddress.IPv4Network | None, why: str, tail: str = "rule") -> dict:
     cond: dict[str, Any] = {}
     if dst is not None and dst.prefixlen:
         addr, mask = _mask(dst)
@@ -657,7 +684,7 @@ def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int]
         # "Anything to anywhere": Cirrus stores it as 0.0.0.0/0 both ways (from a hand-built "Drop everything").
         cond["l3Ips"] = {"srcIpAddress": "0.0.0.0", "srcMask": "0.0.0.0", "dstIpAddress": "0.0.0.0", "dstMask": "0.0.0.0"}
     pol = {
-        "name": _policy_name(unp, n, _slug(svc["name"] if svc["id"] == "custom" and svc["name"] else svc["id"])),
+        "name": _policy_name(unp, n, tail),
         "condition": cond,
         # Shapes match policies hand-built in Cirrus ("Block SSH" and "Allow ICMP"): action.qos with DROP/ACCEPT,
         # YES/IGNORE flags. Cirrus leaves reflexive at IGNORE for allow rules too, so the designer does the same.
