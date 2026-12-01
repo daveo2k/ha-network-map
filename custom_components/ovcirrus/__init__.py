@@ -890,7 +890,8 @@ async def ws_unp_design_apply(hass: HomeAssistant, connection: websocket_api.Act
 
 @websocket_api.require_admin
 @websocket_api.websocket_command(
-    {vol.Required("type"): "ovcirrus/unp_design_delete", vol.Required("entry_id"): str, vol.Required("name"): str}
+    {vol.Required("type"): "ovcirrus/unp_design_delete", vol.Required("entry_id"): str, vol.Required("name"): str,
+     vol.Optional("design"): dict}
 )
 @websocket_api.async_response
 async def ws_unp_design_delete(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
@@ -899,4 +900,4 @@ async def ws_unp_design_delete(hass: HomeAssistant, connection: websocket_api.Ac
     if not coordinator:
         connection.send_error(msg["id"], "not_found", "Unknown entry")
         return
-    connection.send_result(msg["id"], await coordinator.async_designer_delete(msg["name"]))
+    connection.send_result(msg["id"], await coordinator.async_designer_delete(msg["name"], msg.get("design")))

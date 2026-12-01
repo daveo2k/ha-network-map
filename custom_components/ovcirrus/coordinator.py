@@ -1346,9 +1346,16 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         await self.async_request_refresh()
         return {"ok": True, "steps": steps, "errors": [], "name": made["arp"]}
 
-    async def async_designer_delete(self, name: str) -> dict:
-        """Delete a UNP the designer created, with its policy list and policies (only ones made here)."""
+    async def async_designer_delete(self, name: str, design: dict | None = None) -> dict:
+        """Delete a UNP the designer created, with its policy list and policies (only ones made here).
+        With a design and no record (left over from a failed create before records were kept), only the policy
+        list and rules named exactly as the designer names them for that design are deleted, never a UNP."""
         rec = self.store.designed_unps.get(name)
+        if not rec and design and design.get("name") == name:
+            pv = designer.build_preview(design, await self._designer_ctx())
+            if pv["ok"]:
+                made = designer.created_names(pv)
+                rec = {"arp": None, "list": made["list"], "policies": made["policies"], "ports": []}
         if not rec:
             return {"ok": False, "steps": [], "errors": [f"{name} wasn't created by this designer, so it isn't deleted from here."]}
         undo = await self._designer_remove(rec)
@@ -1383,11 +1390,15 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if made.get("arp"):
             await step(f"Delete the UNP {made['arp']}", "DELETE", f"{base}/arps", {"names": [made["arp"]]})
         if made.get("list"):
-            ids = [i for n, i in map(designer.row_name_id, await self.client.get_policy_lists(self.org_id)) if n == made["list"] and i is not None]
+            rows = [r for r in await self.client.get_policy_lists(self.org_id) if designer.row_name_id(r)[0] == made["list"]]
+            ids = [designer.row_name_id(r)[1] for r in rows if designer.row_name_id(r)[1] is not None]
             if ids:
-                sids = [str(i) for i in ids]
+                # Seen live: the spec's {"ids"} is refused with '"data" is required', and {"data": [ids]} with
+                # '"data[0]" must be of type object', so try {id, name} objects, then the rows as Cirrus returns them.
                 await step(f"Delete the policy list {made['list']}", "DELETE", f"{base}/unified-policy-lists",
-                           {"ids": sids}, {"data": {"ids": sids}}, {"data": sids})
+                           {"ids": [str(i) for i in ids]},
+                           {"data": [{"id": str(i), "name": made["list"]} for i in ids]},
+                           {"data": [r.get("policyList") if isinstance(r.get("policyList"), dict) else r for r in rows]})
             else:
                 out.append({"purpose": f"Policy list {made['list']} is already gone from Cirrus", "ok": True})
         if made.get("policies"):
