@@ -639,7 +639,9 @@ def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int]
         "condition": cond,
         # Shapes match policies hand-built in Cirrus ("Block SSH" and "Allow ICMP"): action.qos with DROP/ACCEPT,
         # YES/IGNORE flags. Cirrus leaves reflexive at IGNORE for allow rules too, so the designer does the same.
-        "action": {"qos": {"disposition": action.upper(), "priority": 0}},
+        # No priority: Cirrus reads hand-built rules back with priority 0 but refuses 0 on create (1-7 only);
+        # leaving it out keeps the packets' own priority.
+        "action": {"qos": {"disposition": action.upper()}},
         "advancedOptions": {"enabled": "YES", "reflexive": "IGNORE",
                             "logMatches": "NO", "save": "YES", "sendTrap": "IGNORE", "defaultList": "NO"},
         "validityPeriod": {"type": "ALL_THE_TIME"},

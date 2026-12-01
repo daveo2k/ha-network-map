@@ -458,6 +458,9 @@ def _err_text(status: int, body: Any) -> str:
     if isinstance(body, dict):
         detail = body.get("errorDetailsCode") or body.get("errorMsg") or body.get("message")
         # A refused change: keep everything else Cirrus said (field errors live in varying keys).
+        errs = body.get("errors")
+        if status == 400 and isinstance(errs, list) and errs and all(isinstance(e, dict) for e in errs):
+            return f"HTTP {status}: " + "; ".join(f"{e.get('field') or ''}: {e.get('errorMsg') or e.get('type')}".lstrip(": ") for e in errs)
         extra = {k: v for k, v in body.items() if k not in ("status", "message") and v not in (None, "", [], {})}
         if status == 400 and extra:
             return f"HTTP {status}: {detail} {json.dumps(extra, default=str)[:600]}"
