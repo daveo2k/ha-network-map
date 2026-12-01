@@ -235,7 +235,20 @@ def catalogue(ports: list[dict]) -> list[dict]:
 
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
-NAME_MAX = 32  # Cirrus doesn't publish a limit; AOS policy names are kept short to be safe
+NAME_MAX = 32  # Cirrus doesn't publish a limit for UNP names; AOS names are kept short to be safe
+POLICY_NAME_MAX = 22  # Cirrus refuses longer policy names ("Max length of policy name is: 22"); lists kept to it too
+
+
+def _policy_name(unp: str, n: int, slug: str) -> str:
+    """'<unp>-NN-<slug>' within 22 characters: the number always stays (it keeps the names unique), the service
+    part is shortened first, then the UNP part."""
+    num = f"-{n:02d}"
+    base = unp[: POLICY_NAME_MAX - len(num)]
+    return (base + num + ("-" + slug)[: POLICY_NAME_MAX - len(base) - len(num)]).rstrip("-")
+
+
+def list_name(unp: str) -> str:
+    return f"{unp[: POLICY_NAME_MAX - 6]}-rules"
 
 
 def service_search(iana: dict[str, str], query: str, limit: int = 25, services: list[dict] | None = None) -> list[dict]:
@@ -492,7 +505,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
                      + ", ".join(f"{v['name']} {v['protocol']}" for v in new_ports.values()) + ".")
 
     assignment = _assignment(targets, vlan)
-    plist = f"{name}-rules" if name else "-rules"
+    plist = list_name(name) if name else "-rules"
     requests: list[dict] = []
     for v in new_ports.values():
         # Cirrus's web app uses /api/organizations/... (not the documented /ov/v1) for service ports.
@@ -635,7 +648,7 @@ def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int]
         # "Anything to anywhere": Cirrus stores it as 0.0.0.0/0 both ways (from a hand-built "Drop everything").
         cond["l3Ips"] = {"srcIpAddress": "0.0.0.0", "srcMask": "0.0.0.0", "dstIpAddress": "0.0.0.0", "dstMask": "0.0.0.0"}
     pol = {
-        "name": f"{unp}-{n:02d}-{_slug(svc['name'] if svc['id'] == 'custom' and svc['name'] else svc['id'])}"[:NAME_MAX],
+        "name": _policy_name(unp, n, _slug(svc["name"] if svc["id"] == "custom" and svc["name"] else svc["id"])),
         "condition": cond,
         # Shapes match policies hand-built in Cirrus ("Block SSH" and "Allow ICMP"): action.qos with DROP/ACCEPT,
         # YES/IGNORE flags. Cirrus leaves reflexive at IGNORE for allow rules too, so the designer does the same.
