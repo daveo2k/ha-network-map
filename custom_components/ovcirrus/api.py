@@ -457,5 +457,9 @@ async def _read_json(resp: aiohttp.ClientResponse) -> Any:
 def _err_text(status: int, body: Any) -> str:
     if isinstance(body, dict):
         detail = body.get("errorDetailsCode") or body.get("errorMsg") or body.get("message")
+        # A refused change: keep everything else Cirrus said (field errors live in varying keys).
+        extra = {k: v for k, v in body.items() if k not in ("status", "message") and v not in (None, "", [], {})}
+        if status == 400 and extra:
+            return f"HTTP {status}: {detail} {json.dumps(extra, default=str)[:600]}"
         return f"HTTP {status}: {detail}"
     return f"HTTP {status}: {body}"
