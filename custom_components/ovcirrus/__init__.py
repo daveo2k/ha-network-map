@@ -135,6 +135,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_service_search)
     websocket_api.async_register_command(hass, ws_unp_design_apply)
     websocket_api.async_register_command(hass, ws_unp_design_delete)
+    websocket_api.async_register_command(hass, ws_unp_policy_inspect)
     _register_services(hass)
     return True
 
@@ -886,6 +887,29 @@ async def ws_unp_design_apply(hass: HomeAssistant, connection: websocket_api.Act
         connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
         return
     connection.send_result(msg["id"], await coordinator.async_designer_apply(msg["design"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/unp_policy_inspect", vol.Required("entry_id"): str, vol.Required("names"): [str]}
+)
+@websocket_api.async_response
+async def ws_unp_policy_inspect(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Switch rules exactly as Cirrus stores them, by name, plus the service ports they name (a read)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    want = set(msg["names"])
+    rows = await coordinator.client.get_unified_policies(coordinator.org_id)
+    found = [r for r in rows if ((r.get("policy") or r).get("name")) in want]
+    port_names = {((r.get("policy") or r).get("condition") or {}).get("l4Services", {}).get("dstPortName") for r in found}
+    try:
+        ports = [p for p in await coordinator.client.get_service_ports(coordinator.org_id) if p.get("name") in port_names]
+    except Exception as err:  # noqa: BLE001 - the rules are the point; ports are extra
+        ports = [{"error": str(err)}]
+    connection.send_result(msg["id"], {"policies": found, "missing": sorted(want - {(r.get("policy") or r).get("name") for r in found}),
+                                       "service_ports": ports})
 
 
 @websocket_api.require_admin
