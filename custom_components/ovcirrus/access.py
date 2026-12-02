@@ -172,3 +172,78 @@ def parse_alerts(rows: list[dict]) -> list[dict]:
         )
     out.sort(key=lambda a: -(a["time"] or 0))
     return out
+
+
+def _dev_group(d: dict) -> tuple[str | None, str | None]:
+    """A device's group (id, name), from whichever shape Cirrus used for it."""
+    g = d.get("group") or d.get("deviceGroup") or {}
+    if isinstance(g, dict) and (g.get("id") or g.get("name")):
+        return g.get("id"), g.get("name")
+    return d.get("groupId") or d.get("deviceGroupId"), d.get("groupName") or d.get("deviceGroupName")
+
+
+def ssid_inventory(ssids: list[dict], details: dict[str, dict], groups: list[dict], devices: list[dict],
+                   clients: list[dict]) -> dict:
+    """Which SSIDs each AP broadcasts and how many clients are on each. An SSID reaches an AP through a SITE,
+    DEVICE_GROUP or DEVICE_MAC assignment (from the per-SSID detail); a group's own 'ssids' list is used too,
+    so the answer holds if either source is thin. Read-only."""
+    aps = [d for d in devices if d.get("deviceFamily") == "AP" and d.get("macAddress")]
+    gname = {g.get("id"): g.get("name") for g in groups if g.get("id")}
+    group_ssids: dict[str, set[str]] = {}
+    for g in groups:
+        for s in g.get("ssids") or []:
+            n = s.get("name") if isinstance(s, dict) else s
+            if g.get("id") and n:
+                group_ssids.setdefault(g["id"], set()).add(str(n))
+    per_ap_clients: dict[str, dict[str, int]] = {}
+    per_ssid_clients: dict[str, int] = {}
+    for c in clients:
+        ap, essid = norm_mac(c.get("apMac") or c.get("apMacAddress")), c.get("ssid")
+        if not essid:
+            continue
+        per_ssid_clients[essid] = per_ssid_clients.get(essid, 0) + 1
+        if ap:
+            per_ap_clients.setdefault(ap, {})
+            per_ap_clients[ap][essid] = per_ap_clients[ap].get(essid, 0) + 1
+    out_ssids, reach = [], {}
+    for s in ssids:
+        name = s.get("name") or s.get("essid")
+        if not name:
+            continue
+        det = details.get(name) or {}
+        assigns = []
+        for a in det.get("assignments") or []:
+            mode = a.get("mode") or ""
+            g = a.get("group") or {}
+            row = {"mode": mode, "group": g.get("name") or gname.get(g.get("id")), "group_id": g.get("id"),
+                   "site": (a.get("site") or {}).get("name"), "site_id": (a.get("site") or {}).get("id"),
+                   "macs": [norm_mac(m) for m in a.get("deviceMacs") or [] if norm_mac(m)]}
+            assigns.append(row)
+        hit = set()
+        for ap in aps:
+            mac, (gid, _) = norm_mac(ap["macAddress"]), _dev_group(ap)
+            site = (ap.get("site") or {}).get("id")
+            for a in assigns:
+                if (a["mode"] == "SITE" and a["site_id"] and a["site_id"] == site) or \
+                   (a["mode"] == "DEVICE_GROUP" and gid and a["group_id"] == gid) or \
+                   (a["mode"] == "DEVICE_MAC" and mac in a["macs"]):
+                    hit.add(mac)
+            if gid and name in group_ssids.get(gid, ()):
+                hit.add(mac)
+        reach[name] = hit
+        sec = s.get("encryptionType")
+        out_ssids.append({"name": name, "essid": s.get("essid") or name, "enabled": s.get("enableSSID"),
+                          "hidden": s.get("hideSSID"), "bands": s.get("allowBand"), "security": sec,
+                          "unp": (s.get("accessRoleProfile") or {}).get("arpName"), "assignments": assigns,
+                          "aps": len(hit), "clients": per_ssid_clients.get(s.get("essid") or name, 0)})
+    out_aps = []
+    for ap in aps:
+        mac = norm_mac(ap["macAddress"])
+        gid, gn = _dev_group(ap)
+        broadcasting = [s for s in out_ssids if mac in reach.get(s["name"], ()) and s["enabled"] is not False]
+        out_aps.append({"name": ap.get("name") or ap.get("friendlyName") or mac, "mac": mac, "model": ap.get("modelName"),
+                        "group": gn or gname.get(gid), "group_known": bool(gid),
+                        "ssids": [{"name": s["name"], "essid": s["essid"], "bands": s["bands"], "hidden": s["hidden"],
+                                   "clients": (per_ap_clients.get(mac) or {}).get(s["essid"], 0)} for s in broadcasting],
+                        "clients": sum((per_ap_clients.get(mac) or {}).values())})
+    return {"ssids": out_ssids, "aps": out_aps}

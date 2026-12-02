@@ -136,6 +136,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_apply)
     websocket_api.async_register_command(hass, ws_unp_design_delete)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
+    websocket_api.async_register_command(hass, ws_ssid_inventory)
     _register_services(hass)
     return True
 
@@ -910,6 +911,20 @@ async def ws_unp_policy_inspect(hass: HomeAssistant, connection: websocket_api.A
         ports = [{"error": str(err)}]
     connection.send_result(msg["id"], {"policies": found, "missing": sorted(want - {(r.get("policy") or r).get("name") for r in found}),
                                        "service_ports": ports})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "ovcirrus/ssid_inventory", vol.Required("entry_id"): str})
+@websocket_api.async_response
+async def ws_ssid_inventory(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Which SSIDs each AP broadcasts, from Cirrus's SSID config and assignments, with client counts (a read)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    try:
+        connection.send_result(msg["id"], await coordinator.async_ssid_inventory())
+    except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
+        connection.send_error(msg["id"], "cirrus_error", str(err))
 
 
 @websocket_api.require_admin

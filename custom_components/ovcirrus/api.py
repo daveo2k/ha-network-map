@@ -8,6 +8,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -233,6 +234,14 @@ class CirrusClient:
     async def get_groups(self, org_id: str) -> list[dict]:
         """Device groups of every site (AP groups and the site's 'default device group'), with device counts."""
         return await self._get(f"/ov/v1/organizations/{org_id}/groups") or []
+
+    async def get_ssids(self, org_id: str) -> list[dict]:
+        """Every SSID defined in the organization (name, ESSID, bands, enabled/hidden, security). Read-only."""
+        return await self._get(f"/ov/v1/organizations/{org_id}/wlan/ssids", optional=True) or []
+
+    async def get_ssid(self, org_id: str, name: str) -> dict:
+        """One SSID by name, with its assignments (site, device group or device MACs). Read-only."""
+        return await self._get(f"/ov/v1/organizations/{org_id}/wlan/ssids/name/{quote(name, safe='')}", optional=True) or {}
 
     async def get_devices(self, org_id: str) -> list[dict]:
         return await self._get(f"/ov/v1/organizations/{org_id}/sites/devices") or []

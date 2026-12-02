@@ -20,7 +20,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .access import add_seen_vlans, parse_alerts, parse_sessions, parse_unps
+from .access import add_seen_vlans, parse_alerts, parse_sessions, parse_unps, ssid_inventory
 from .api import CirrusApiError, CirrusAuthError, CirrusClient, CirrusError, CirrusForbiddenError
 from .assets import AssetCache
 from .history import RateHistory
@@ -1230,6 +1230,30 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                     node["is_new"] = True
             site_map["summary"]["new_devices"] = len(self.store.recent_new())
 
+    async def async_ssid_inventory(self) -> dict:
+        """Which SSIDs each AP broadcasts (from Cirrus's SSID config and assignments) with client counts. A read."""
+        data = self.data or CirrusData()
+        ssids = await self.client.get_ssids(self.org_id)
+        names = [s.get("name") for s in ssids if s.get("name")]
+        got = await asyncio.gather(*(self.client.get_ssid(self.org_id, n) for n in names), return_exceptions=True)
+        details, errors = {}, []
+        for n, d in zip(names, got):
+            if isinstance(d, Exception):
+                errors.append(f"{n}: {d}")
+            elif isinstance(d, dict):
+                details[n] = {**(d.get("ssid") or {}), "assignments": d.get("assignments") or []}
+        try:
+            groups = await self.client.get_groups(self.org_id)
+        except Exception as err:  # noqa: BLE001 - assignments alone still answer most of it
+            groups = []
+            errors.append(f"groups: {err}")
+        inv = ssid_inventory(ssids, details, groups, list(data.devices.values()), list((data.clients or {}).values()))
+        ap = next((d for d in data.devices.values() if d.get("deviceFamily") == "AP"), {})
+        inv["errors"] = errors
+        inv["shape"] = {"ap_keys": sorted(ap), "group_keys": sorted(groups[0]) if groups else [],
+                        "group_ssids_sample": (groups[0].get("ssids") if groups else None)}
+        return inv
+
     # ---------------------------------------------------------------- UNP designer (preview only)
     async def _designer_ctx(self) -> dict:
         from homeassistant.components.network import async_get_source_ip
@@ -1623,4 +1647,14 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
 
 def device_status(data: CirrusData, device: dict[str, Any]) -> str:
     mac = norm_mac(device.get("macAddress"))
-    return data.node_status.get(mac or "", "unknown")
+    status = data.node_status.get(mac or "", "unknown")
+    if status != "unknown":
+        return status
+    # Not in the topology's reachability (seen on an outdoor AP): fall back to when Cirrus last heard from it.
+    seen = _int(device.get("lastSeenTime"))
+    if not seen:
+        return status
+    age = time.time() - (seen / 1000 if seen > 10**11 else seen)
+    if age < 15 * 60:
+        return "online"
+    return "offline" if age > 60 * 60 else "unknown"
