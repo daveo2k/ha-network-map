@@ -194,7 +194,7 @@ def build_preview(
             elif pool:
                 notes.append(f"{ip} is outside the DHCP pool, so it can only ever be handed out by this reservation.")
     if net and not ip:
-        errors.append("Pick an IP address.")
+        notes.append("No IP chosen: the device keeps getting its address by DHCP, and UniFi is not changed.")
 
     unp_info = (unps or {}).get(unp) if unp else None
     if unp and not unp_info:

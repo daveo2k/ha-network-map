@@ -753,7 +753,7 @@ async def ws_register_preview(hass: HomeAssistant, connection: websocket_api.Act
         vol.Required("name"): str,
         vol.Required("mac"): str,
         vol.Required("network_id"): str,
-        vol.Required("ip"): str,
+        vol.Optional("ip", default=""): vol.Any(None, str),
         vol.Optional("unp"): vol.Any(None, str),
         vol.Required("confirm"): str,
     }
