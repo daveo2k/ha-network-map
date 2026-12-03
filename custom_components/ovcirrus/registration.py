@@ -280,8 +280,19 @@ def build_preview(
                     "request": {
                         "method": "POST",
                         "path": "/api/ov/v1/organizations/{org}/am/accounts/company-properties",
-                        # Cirrus requires the PSK switch on a create although its spec marks only deviceMac required.
-                        "body": {"deviceMac": mac, **body, "enableDeviceSpecificPSK": "DISABLED"},
+                        # Cirrus requires more than its spec says (only deviceMac is marked required) and names one
+                        # missing field per refusal: the PSK switch and its expiry were both demanded, so every
+                        # enum field is sent with its neutral value.
+                        "body": {
+                            "deviceMac": mac,
+                            **body,
+                            "enableDeviceSpecificPSK": "DISABLED",
+                            "expireFlag": "Never",
+                            "deviceFamily": "Others",
+                            "deviceCategory": "Others",
+                            "deviceOS": "Others",
+                            "otherAttributes": [],
+                        },
                     },
                 }
             )
