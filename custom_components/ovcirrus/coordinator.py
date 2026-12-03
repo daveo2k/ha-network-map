@@ -1509,7 +1509,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
     # Fields of an existing ARP that are sent back unchanged when only an assignment is added (Cirrus's update
     # call needs the "arp" object; these are the plain settings its spec lists, never policies or captive portal).
     _ARP_KEEP = ("arpName", "mappingType", "authFlag", "mobileTag", "redirectStatus", "dhcpOption82Status", "childStatus",
-                 "inactivityInterval", "clientSessionLogging", "walledGarden", "clientIsolationAllowedList")
+                 "inactivityInterval", "clientSessionLogging", "walledGarden", "clientIsolationAllowedList",
+                 "bandwidthControl", "captivePortal")
 
     async def async_unp_assign(self, name: str, target_id: str, vlan: int, apply: bool = False) -> dict:
         """Assign an existing UNP to one more switch (VLAN mapping), keeping its other assignments: Cirrus's
