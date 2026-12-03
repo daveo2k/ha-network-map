@@ -280,7 +280,8 @@ def build_preview(
                     "request": {
                         "method": "POST",
                         "path": "/api/ov/v1/organizations/{org}/am/accounts/company-properties",
-                        "body": {"deviceMac": mac, **body},
+                        # Cirrus requires the PSK switch on a create although its spec marks only deviceMac required.
+                        "body": {"deviceMac": mac, **body, "enableDeviceSpecificPSK": "DISABLED"},
                     },
                 }
             )
