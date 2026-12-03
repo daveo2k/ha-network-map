@@ -84,6 +84,34 @@ class UnifiClient:
                 raise UnifiError(f"{path}: {err}") from err
         raise UnifiAuthError("session rejected")
 
+    async def send(self, method: str, path: str, body: dict) -> Any:
+        """A change (POST / PUT) to the Network app, used only by the registration write step. A 403 means the
+        account is read-only: UniFi needs a local account with the Site Admin role for this."""
+        session = await self._ensure_session()
+        if not self._csrf:
+            await self.login()
+        for attempt in (1, 2):
+            headers = {"X-Csrf-Token": self._csrf} if self._csrf else {}
+            try:
+                async with session.request(
+                    method, f"https://{self.host}/proxy/network{path}", json=body, headers=headers, ssl=self._ssl, timeout=TIMEOUT
+                ) as resp:
+                    if resp.status == 401 and attempt == 1:
+                        await self.login()
+                        continue
+                    data = await resp.json(content_type=None) if resp.content_length != 0 else {}
+                    if resp.status == 403:
+                        raise UnifiError(f"{path}: HTTP 403 (the UniFi account is read-only; give it the Site Admin role)")
+                    if resp.status != 200:
+                        msg = ((data or {}).get("meta") or {}).get("msg") if isinstance(data, dict) else None
+                        raise UnifiError(f"{path}: HTTP {resp.status}" + (f" ({msg})" if msg else ""))
+                    if resp.headers.get("X-Updated-Csrf-Token"):
+                        self._csrf = resp.headers["X-Updated-Csrf-Token"]
+                    return data.get("data", data) if isinstance(data, dict) else data
+            except aiohttp.ClientError as err:
+                raise UnifiError(f"{path}: {err}") from err
+        raise UnifiAuthError("session rejected")
+
     async def health(self) -> list[dict]:
         return await self._get(f"/api/s/{self.site}/stat/health") or []
 

@@ -1506,6 +1506,120 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             unifi_site=getattr(self.unifi, "site", None) if self.unifi else None,
         )
 
+    # Fields of an existing ARP that are sent back unchanged when only an assignment is added (Cirrus's update
+    # call needs the "arp" object; these are the plain settings its spec lists, never policies or captive portal).
+    _ARP_KEEP = ("arpName", "mappingType", "authFlag", "mobileTag", "redirectStatus", "dhcpOption82Status", "childStatus",
+                 "inactivityInterval", "clientSessionLogging", "walledGarden", "clientIsolationAllowedList")
+
+    async def async_unp_assign(self, name: str, target_id: str, vlan: int, apply: bool = False) -> dict:
+        """Assign an existing UNP to one more switch (VLAN mapping), keeping its other assignments: Cirrus's
+        update takes an ASSIGN entry, so existing AP group / switch assignments are not resent. With apply=False
+        nothing is sent; the result shows the UNP as Cirrus has it and the exact request."""
+        rows = await self.client.get_access_role_profiles(self.org_id)
+        row = next((r for r in rows if r.get("arpName") == name or r.get("name") == name), None)
+        if not row:
+            return {"ok": False, "errors": [f"There is no UNP called {name} in Cirrus."]}
+        detail = await self.client.get_access_role_profile(self.org_id, row.get("id"))
+        src = detail.get("arp") if isinstance(detail.get("arp"), dict) else {**row, **detail}
+        target = next((t for t in (await self._designer_ctx()).get("targets") or [] if t["id"] == target_id), None)
+        errors: list[str] = []
+        if not target or target.get("kind") != "Switch":
+            errors.append("Pick a switch to assign it to.")
+        if not 2 <= int(vlan) <= 4090:
+            errors.append("The VLAN must be between 2 and 4090.")
+        if (src.get("policyList") or {}).get("name") if isinstance(src.get("policyList"), dict) else src.get("policyList"):
+            errors.append(f"{name} has a policy list; adding a switch to a UNP with rules isn't supported here yet.")
+        assigned = detail.get("assignments") if isinstance(detail.get("assignments"), list) else row.get("assignments") or []
+        mac = (target or {}).get("device_mac")
+        if mac and any(norm_mac(a.get("deviceMac")) == norm_mac(mac) for a in assigned if isinstance(a, dict)):
+            errors.append(f"{name} is already assigned to {target['name']}.")
+        arp = {k: src[k] for k in self._ARP_KEEP if k in src}
+        arp["arpName"] = name
+        arp.setdefault("mappingType", "Vlan")
+        body = {
+            "arp": arp,
+            "assignments": [{
+                "deviceMac": mac,
+                "vlanTunnelMapping": {"mappingType": "Vlan", "useExistingTunnel": False, "vlans": [str(int(vlan))]},
+                "assignmentType": "ASSIGN",
+                "mode": "DEVICE_MAC",
+            }],
+        }
+        path = f"/ov/v1/organizations/{self.org_id}/network-configuration/arps"
+        current = [{k: a.get(k) for k in ("mode", "groupId", "groupName", "deviceMac", "deviceName", "vlanTunnelMapping") if a.get(k) is not None}
+                   for a in assigned if isinstance(a, dict)]
+        out = {"ok": not errors, "errors": errors, "unp": name, "current_assignments": current,
+               "arp_fields_read": sorted(src.keys()), "request": {"method": "PUT", "path": path, "body": body}}
+        if errors or not apply:
+            return out
+        try:
+            await self.client.send("PUT", path, body)
+        except CirrusError as err:
+            return {**out, "ok": False, "errors": [f"Cirrus refused the update: {err}"]}
+        after = await self.client.get_access_role_profile(self.org_id, row.get("id"))
+        now = after.get("assignments") if isinstance(after.get("assignments"), list) else []
+        out["after_assignments"] = [{k: a.get(k) for k in ("mode", "groupId", "groupName", "deviceMac", "vlanTunnelMapping") if a.get(k) is not None}
+                                    for a in now if isinstance(a, dict)]
+        out["kept_all"] = len(now) >= len(assigned) + 1
+        _LOGGER.info("UNP %s assigned to %s on VLAN %s", name, (target or {}).get("name"), vlan)
+        await self.async_request_refresh()
+        return out
+
+    async def async_registration_apply(self, req: dict) -> dict:
+        """Register a device: the preview is rebuilt here from fresh data (never taken from the browser), then
+        sent in order: the UniFi reservation, the Cirrus company property, the CoA. If a Cirrus step is refused
+        the UniFi client is put back as it was, so a failed registration leaves nothing half done."""
+        if self.unifi:  # fresh known-clients list, so the update targets the right row and the undo is exact
+            try:
+                self.data.unifi_known = await self.unifi.known_clients()
+            except UnifiError as err:
+                return {"ok": False, "steps": [], "errors": [f"Could not read UniFi's clients: {err}"]}
+        pv = await self.async_registration_preview(req)
+        if not pv["ok"]:
+            return {"ok": False, "steps": [], "errors": pv["errors"]}
+        mac = pv["device"]["mac"]
+        before = next((dict(k) for k in self.data.unifi_known if norm_mac(k.get("mac")) == mac), None)
+        steps: list[dict] = []
+        unifi_done: dict | None = None  # {"method", "path", "id"} of the UniFi change, for the undo
+        for ch in pv["changes"]:
+            q = ch["request"]
+            try:
+                if ch["system"] == "UniFi":
+                    if not self.unifi:
+                        raise UnifiError("No UniFi gateway is set up in this integration.")
+                    path = q["path"].removeprefix("/proxy/network")
+                    res = await self.unifi.send(q["method"], path, q["body"])
+                    row = (res[0] if isinstance(res, list) and res else res) or {}
+                    unifi_done = {"method": q["method"], "path": path, "id": row.get("_id") if isinstance(row, dict) else None}
+                else:
+                    path = q["path"].replace("/api/ov/v1/organizations/{org}", f"/ov/v1/organizations/{self.org_id}")
+                    await self.client.send(q["method"], path, q["body"])
+            except Exception as err:  # noqa: BLE001 - report it and undo the UniFi change
+                _LOGGER.warning("Registration: %s refused '%s': %s", ch["system"], ch["title"], err)
+                steps.append({"title": ch["title"], "system": ch["system"], "ok": False, "error": str(err)})
+                undo = await self._registration_undo_unifi(unifi_done, before, mac) if unifi_done else None
+                return {"ok": False, "steps": steps, "undo": undo,
+                        "errors": [f"{ch['system']} refused “{ch['title']}”: {err}"]}
+            steps.append({"title": ch["title"], "system": ch["system"], "ok": True})
+        _LOGGER.info("Registration: %s (%s) registered: %s", pv["device"]["name"], mac, [s["title"] for s in steps])
+        await self.async_request_refresh()
+        return {"ok": True, "steps": steps, "errors": [], "device": pv["device"], "notes": pv["notes"]}
+
+    async def _registration_undo_unifi(self, done: dict, before: dict | None, mac: str) -> dict:
+        """Put the UniFi client back: restore its earlier name / fixed-IP fields, or delete the row we created."""
+        try:
+            if done["method"] == "PUT" and before is not None:
+                keys = ("name", "use_fixedip", "fixed_ip", "network_id")
+                body = {k: before.get(k) for k in keys if k in before}
+                body.setdefault("use_fixedip", False)
+                await self.unifi.send("PUT", done["path"], body)
+            elif done["method"] == "POST":
+                await self.unifi.send("POST", f"/api/s/{self.unifi.site}/cmd/stamgr", {"cmd": "forget-sta", "macs": [mac.lower()]})
+            return {"ok": True}
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Registration: could not undo the UniFi change: %s", err)
+            return {"ok": False, "error": f"Could not undo the UniFi change ({err}); check the client in UniFi."}
+
     async def async_alert_details(self, alert_id: str) -> dict:
         """More about one alert for the card's details panel, fetched when it is opened. Read-only GETs:
         every field Cirrus sent for it, its category from the alert definitions, and the client's other alerts

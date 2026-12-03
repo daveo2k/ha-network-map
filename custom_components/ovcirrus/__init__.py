@@ -125,6 +125,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_ack_alerts)
     websocket_api.async_register_command(hass, ws_register_options)
     websocket_api.async_register_command(hass, ws_register_preview)
+    websocket_api.async_register_command(hass, ws_register_apply)
+    websocket_api.async_register_command(hass, ws_aaa_inspect)
+    websocket_api.async_register_command(hass, ws_unp_assign)
     websocket_api.async_register_command(hass, ws_register_ping)
     websocket_api.async_register_command(hass, ws_alert_details)
     websocket_api.async_register_command(hass, ws_client_history)
@@ -740,6 +743,73 @@ async def ws_register_preview(hass: HomeAssistant, connection: websocket_api.Act
         return
     req = {k: msg.get(k) for k in ("name", "mac", "network_id", "ip", "unp")}
     connection.send_result(msg["id"], await coordinator.async_registration_preview(req))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ovcirrus/register_apply",
+        vol.Required("entry_id"): str,
+        vol.Required("name"): str,
+        vol.Required("mac"): str,
+        vol.Required("network_id"): str,
+        vol.Required("ip"): str,
+        vol.Optional("unp"): vol.Any(None, str),
+        vol.Required("confirm"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_register_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Register a device (a write to UniFi and Cirrus). `confirm` must repeat the device's MAC."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    if norm_mac(msg["confirm"]) is None or norm_mac(msg["confirm"]) != norm_mac(msg["mac"]):
+        connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the device's MAC")
+        return
+    req = {k: msg.get(k) for k in ("name", "mac", "network_id", "ip", "unp")}
+    connection.send_result(msg["id"], await coordinator.async_registration_apply(req))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ovcirrus/unp_assign",
+        vol.Required("entry_id"): str,
+        vol.Required("name"): str,
+        vol.Required("target"): str,
+        vol.Required("vlan"): int,
+        vol.Optional("apply", default=False): bool,
+        vol.Optional("confirm", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def ws_unp_assign(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Assign an existing UNP to a switch. Preview unless apply=True, which needs `confirm` to repeat the UNP name."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    if msg["apply"] and msg["confirm"] != msg["name"]:
+        connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
+        return
+    try:
+        connection.send_result(msg["id"], await coordinator.async_unp_assign(msg["name"], msg["target"], msg["vlan"], msg["apply"]))
+    except CirrusError as err:
+        connection.send_error(msg["id"], "cirrus_error", str(err))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "ovcirrus/aaa_inspect", vol.Required("entry_id"): str})
+@websocket_api.async_response
+async def ws_aaa_inspect(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """AAA profiles (and the switches they're assigned to) and AAA servers, as Cirrus stores them (a read)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    connection.send_result(msg["id"], await coordinator.client.get_aaa(coordinator.org_id))
 
 
 @websocket_api.websocket_command(

@@ -386,6 +386,29 @@ class CirrusClient:
                 return rows
             offset += PAGE_SIZE
 
+    async def get_aaa(self, org_id: str) -> dict:
+        """AAA profiles (with the switches each is assigned to) and AAA servers, as Cirrus stores them. Read-only."""
+        out: dict = {"profiles": [], "servers": [], "errors": {}}
+        for key, path in (("profiles", "networkconfig-service/aaa-profiles"), ("servers", "network-configuration/aaa-servers")):
+            try:
+                rows = await self._get(f"/ov/v1/organizations/{org_id}/{path}", optional=True)
+                if isinstance(rows, list):
+                    out[key] = rows
+                elif isinstance(rows, dict):
+                    out[key] = rows.get("list") or rows.get("result") or [rows]
+            except CirrusError as err:
+                out["errors"][key] = str(err)
+        for p in out["profiles"]:
+            pid = (p.get("id") or p.get("_id")) if isinstance(p, dict) else None
+            if not pid:
+                continue
+            try:
+                p["_assignments"] = await self._get(
+                    f"/ov/v1/organizations/{org_id}/networkconfig-service/aaa-profiles/{pid}/assignments", optional=True)
+            except CirrusError as err:
+                p["_assignments_error"] = str(err)
+        return out
+
     async def get_company_properties(self, org_id: str) -> list[dict]:
         """UPAM company properties (MAC -> device name, Access Role Profile). Read-only."""
         rows: list[dict] = []
