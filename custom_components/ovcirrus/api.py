@@ -372,6 +372,14 @@ class CirrusClient:
         rows = await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/configuration-groups/ip-groups", optional=True) or []
         return [(r.get("ipGroup") if isinstance(r.get("ipGroup"), dict) else r) for r in rows if isinstance(r, dict)]
 
+    async def get_policy_services(self, org_id: str) -> list[dict]:
+        """Cirrus policy services (a protocol plus a source and/or destination service port), raw rows."""
+        return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/policy-services", optional=True) or []
+
+    async def get_service_groups(self, org_id: str) -> list[dict]:
+        """Cirrus service groups (named sets of policy services that a switch rule can match on), raw rows."""
+        return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/service-groups", optional=True) or []
+
     async def get_policy_lists(self, org_id: str) -> list[dict]:
         return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/unified-policy-lists/all", optional=True) or []
 

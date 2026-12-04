@@ -1043,7 +1043,7 @@ async def ws_unp_design_remove(hass: HomeAssistant, connection: websocket_api.Ac
 
 @websocket_api.require_admin
 @websocket_api.websocket_command(
-    {vol.Required("type"): "ovcirrus/unp_policy_inspect",vol.Required("entry_id"): str, vol.Required("names"): [str]}
+    {vol.Required("type"): "ovcirrus/unp_policy_inspect",vol.Required("entry_id"): str, vol.Required("names"): [str], vol.Optional("catalog"): bool}
 )
 @websocket_api.async_response
 async def ws_unp_policy_inspect(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
@@ -1060,8 +1060,23 @@ async def ws_unp_policy_inspect(hass: HomeAssistant, connection: websocket_api.A
         ports = [p for p in await coordinator.client.get_service_ports(coordinator.org_id) if p.get("name") in port_names]
     except Exception as err:  # noqa: BLE001 - the rules are the point; ports are extra
         ports = [{"error": str(err)}]
-    connection.send_result(msg["id"], {"policies": found, "missing": sorted(want - {(r.get("policy") or r).get("name") for r in found}),
-                                       "service_ports": ports})
+    out = {"policies": found, "missing": sorted(want - {(r.get("policy") or r).get("name") for r in found}), "service_ports": ports}
+    if msg.get("catalog"):
+        # The service building blocks as Cirrus stores them: service groups, policy services, and the service ports
+        # that aren't Cirrus built-ins, plus every switch rule that matches on a service group.
+        for key, call in (("service_groups", coordinator.client.get_service_groups), ("policy_services", coordinator.client.get_policy_services)):
+            try:
+                out[key] = await call(coordinator.org_id)
+            except Exception as err:  # noqa: BLE001 - report it in place
+                out[key] = [{"error": str(err)}]
+        try:
+            out["custom_service_ports"] = [p for p in await coordinator.client.get_service_ports(coordinator.org_id)
+                                           if not p.get("isDefault") and not p.get("default") and not p.get("predefined")]
+        except Exception as err:  # noqa: BLE001
+            out["custom_service_ports"] = [{"error": str(err)}]
+        out["group_rules"] = [r for r in rows if (((r.get("policy") or r).get("condition") or {}).get("l4Services") or {}).get("serviceGroup")
+                              or (((r.get("policy") or r).get("condition") or {}).get("l4Services") or {}).get("service")]
+    connection.send_result(msg["id"], out)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ovcirrus/ssid_inventory", vol.Required("entry_id"): str})
