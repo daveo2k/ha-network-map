@@ -110,6 +110,39 @@ SERVICES: list[dict] = [
 SERVICE_BY_ID = {s["id"]: s for s in SERVICES}
 
 PRIVATE_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"]
+PRIVATE_GROUP = "Private-ranges"  # the Cirrus IP group the designer creates when none holds exactly PRIVATE_RANGES
+
+
+def group_cidrs(group: dict) -> set[str]:
+    """A Cirrus IP group's ranges as CIDRs. Cirrus reads them back as {ip: mask}; writes take a list."""
+    ips = group.get("ips") if isinstance(group, dict) else None
+    items = ips.items() if isinstance(ips, dict) else ((x, None) for x in ips or [])
+    out: set[str] = set()
+    for ip, mask in items:
+        try:
+            out.add(str(ipaddress.ip_network(f"{ip}/{mask}" if mask else str(ip), strict=False)))
+        except ValueError:
+            continue
+    return out
+
+
+def private_group(groups: list[dict]) -> tuple[dict, bool]:
+    """(the IP group to use for 'local addresses', whether it has to be created). An existing NETWORK group
+    holding exactly the private ranges is reused; otherwise a new one is named, avoiding names already taken."""
+    want = set(PRIVATE_RANGES)
+    for g in groups or []:
+        if isinstance(g, dict) and (g.get("type") or "NETWORK") == "NETWORK" and group_cidrs(g) == want:
+            return g, False
+    taken = {str(g.get("name") or "").lower() for g in groups or [] if isinstance(g, dict)}
+    name, k = PRIVATE_GROUP, 2
+    while name.lower() in taken:
+        name, k = f"{PRIVATE_GROUP}-{k}", k + 1
+    return {"name": name, "type": "NETWORK", "ips": list(PRIVATE_RANGES)}, True
+
+
+def _group_ref(group: dict) -> dict:
+    """How a policy names an IP group: the group as Cirrus reads it back (id once it exists)."""
+    return {k: group[k] for k in ("id", "name", "type", "ips") if k in group}
 
 # Starting points; each fills the rule list, which can then be edited.
 TEMPLATES: list[dict] = [
@@ -350,6 +383,11 @@ def build_preview(design: dict, ctx: dict) -> dict:
     port_idx = _port_index(cirrus_ports)
     extra = {s["id"]: s for s in catalogue(cirrus_ports) if s["id"].startswith("cp:")}
     nets = {n["id"]: n for n in ctx.get("networks") or []}
+    # Local addresses as one Cirrus IP group (one switch rule per service instead of five), when Cirrus's IP
+    # groups could be read; design["ip_group"] = False keeps one rule per range.
+    pgroup, pgroup_new, pgroup_used = None, False, False
+    if ctx.get("ip_groups") is not None and design.get("ip_group", True) is not False:
+        pgroup, pgroup_new = private_group(ctx["ip_groups"])
 
     name = str(design.get("name") or "").strip()
     if not name:
@@ -429,7 +467,8 @@ def build_preview(design: dict, ctx: dict) -> dict:
         if kind == "any":
             dests = [("anywhere", None)]
         elif kind == "local":
-            dests = [(r, ipaddress.IPv4Network(r)) for r in PRIVATE_RANGES]
+            dests = ([(f"local addresses (IP group {pgroup['name']})", "group")] if pgroup
+                     else [(r, ipaddress.IPv4Network(r)) for r in PRIVATE_RANGES])
         elif kind == "internet":
             # An ACL can't say "not local": block the same service to local ranges first, then allow it anywhere.
             dests = [("anywhere", None)]
@@ -484,11 +523,13 @@ def build_preview(design: dict, ctx: dict) -> dict:
         if kind == "local" and svc["id"] == "any" and action == "Drop":
             local_blocked = True
         if kind == "internet" and not local_blocked:  # an earlier "block anything local" already covers it
-            for net in PRIVATE_RANGES:
+            for net in ([None] if pgroup else PRIVATE_RANGES):
                 for proto, rng in combos:
-                    policies.append(_policy(name, len(policies) + 1, svc, proto, rng, "Drop", ipaddress.IPv4Network(net),
+                    policies.append(_policy(name, len(policies) + 1, svc, proto, rng, "Drop",
+                                            ipaddress.IPv4Network(net) if net else None,
                                             f"rule {i}: keep {_svc_label(svc)} off local addresses",
-                                            ("no-" + tail(proto)) if own else tail(proto, "lan"), inbound))
+                                            ("no-" + tail(proto)) if own else tail(proto, "lan"), inbound, group=pgroup if not net else None))
+            pgroup_used = pgroup_used or bool(pgroup)
         for lbl, net in dests:
             for proto, rng in combos:
                 # Say which part of the rule this is, so a rule split over TCP and UDP doesn't show as "rule 2" twice.
@@ -497,7 +538,10 @@ def build_preview(design: dict, ctx: dict) -> dict:
                 verb = "allow" if action == "Accept" else "block"
                 why = (f"rule {i}: {verb} {lbl} connecting in to {_svc_label(svc)} (replies by source port)" if inbound
                        else f"rule {i}: {verb} {_svc_label(svc)} to {lbl}") + (f" ({part})" if part else "")
-                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, why, tail(proto), inbound))
+                is_group = net == "group"
+                pgroup_used = pgroup_used or is_group
+                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, None if is_group else net, why,
+                                        tail(proto), inbound, group=pgroup if is_group else None))
 
     warnings.extend(_shadowed(rules, gw_ip, ha_ip, nets, iana, extra))
     ends_blocked = bool(rules) and _is_block_all(rules[-1])
@@ -558,6 +602,13 @@ def build_preview(design: dict, ctx: dict) -> dict:
     assignment = _assignment(targets, vlan)
     plist = list_name(name) if name else "-rules"
     requests: list[dict] = []
+    if pgroup_used:
+        notes.append(f"Local addresses ({', '.join(PRIVATE_RANGES)}) are matched with the Cirrus IP group {pgroup['name']}"
+                     + (", created first." if pgroup_new else ".") + " One switch rule per service instead of five.")
+        if pgroup_new:
+            requests.append({"method": "POST", "path": f"{base}/configuration-groups/ip-groups",
+                             "purpose": f"Create the IP group {pgroup['name']} with the {len(PRIVATE_RANGES)} local address ranges",
+                             "body": {"name": pgroup["name"], "type": "NETWORK", "ips": list(PRIVATE_RANGES)}})
     for v in new_ports.values():
         # Cirrus's web app uses /api/organizations/... (not the documented /ov/v1) for service ports.
         requests.append({"method": "POST", "path": f"/organizations/{org}/network-configuration/service-ports",
@@ -591,6 +642,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
         "network": vnet and {k: vnet.get(k) for k in ("name", "cidr", "gateway")},
         "policy_count": len(policies),
         "rule_precedence": rule_prec,
+        "ip_group": {"name": pgroup["name"], "create": pgroup_new} if pgroup_used else None,
         "requests": requests if not errors else [],
     }
 
@@ -600,7 +652,8 @@ def _is_catch_all_drop(pol: dict) -> bool:
     cond = pol.get("condition") or {}
     l3 = cond.get("l3Ips") or {}
     l4 = {k: v for k, v in (cond.get("l4Services") or {}).items() if v}
-    wide = all(l3.get(k) in (None, "", "0.0.0.0") for k in ("srcIpAddress", "srcMask", "dstIpAddress", "dstMask"))
+    wide = (all(l3.get(k) in (None, "", "0.0.0.0") for k in ("srcIpAddress", "srcMask", "dstIpAddress", "dstMask"))
+            and not _l3_group(l3, "dst") and not _l3_group(l3, "src"))
     return ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "DROP" and not l4 and wide
 
 
@@ -612,6 +665,22 @@ def _cidr(ip: Any, mask: Any) -> str | None:
         return str(ipaddress.ip_network(f"{ip}/{mask or '255.255.255.255'}", strict=False))
     except ValueError:
         return f"{ip}/{mask}"
+
+
+def _l3_group(l3: dict, side: str) -> dict | None:
+    """The IP group a rule's source or destination uses, if any ('useExisting…IpGroup' with the group)."""
+    g = l3.get(f"{side}IpGroup")
+    if l3.get(f"useExisting{side.capitalize()}IpGroup") and g:
+        return g if isinstance(g, dict) else {"name": str(g)}
+    return None
+
+
+def _l3_side(l3: dict, side: str) -> str | None:
+    g = _l3_group(l3, side)
+    if g:
+        cidrs = sorted(group_cidrs(g), key=lambda c: ipaddress.ip_network(c))
+        return f"IP group {g.get('name') or '?'}" + (f" ({', '.join(cidrs)})" if cidrs else "")
+    return _cidr(l3.get(f"{side}IpAddress"), l3.get(f"{side}Mask"))
 
 
 def describe_policy(pol: dict) -> str:
@@ -632,9 +701,70 @@ def describe_policy(pol: dict) -> str:
         svc = f"{proto} {ports(l4['dstPortRange'])}".strip()
     else:
         svc = proto or "everything"
-    dst = _cidr(l3.get("dstIpAddress"), l3.get("dstMask")) or "anywhere"
-    src = _cidr(l3.get("srcIpAddress"), l3.get("srcMask"))
+    dst = _l3_side(l3, "dst") or "anywhere"
+    src = _l3_side(l3, "src")
     return f"{act} {svc} to {dst}" + (f" from {src}" if src else "")
+
+
+def _retag(name: str, unp: str, tag: str) -> str:
+    """'Pi-Test-05-lan-ntp' -> 'Pi-Test-r05-lan-ntp' (tag 'r') and back (tag ''), within 22 characters, so a
+    rebuilt list's rules can be created before the old ones are deleted."""
+    m = re.match(r"^(.*?)-r?(\d{2})(?:-(.*))?$", name)
+    n, rest = (int(m.group(2)), m.group(3) or "") if m else (0, name)
+    num = f"-{tag}{n:02d}"
+    base = unp[: POLICY_NAME_MAX - len(num)]
+    return (base + num + ("-" + rest if rest else "")[: POLICY_NAME_MAX - len(base) - len(num)]).rstrip("-")
+
+
+def build_rebuild(design: dict, live: list[dict], list_members: list[str], made: list[str], ctx: dict,
+                  list_name_: str, shared: set[str] | None = None) -> dict:
+    """Rebuild a UNP's policy list from its design: create the new switch rules (with names the live ones don't
+    use), point the list at them in one update, then delete the old ones. The UNP itself is left alone.
+    live/list_members: the list as Cirrus has it now; made: rule names the designer created; shared: rule names
+    other policy lists use (never deleted). Sends nothing."""
+    unp = design.get("name") or ""
+    sub = {**ctx, "unps": [u for u in ctx.get("unps") or [] if u.lower() != unp.lower()]}
+    pv = build_preview(design, sub)
+    out = {k: pv.get(k) for k in ("ok", "errors", "warnings", "notes", "summary", "rule_precedence", "ip_group")}
+    out.update({"requests": [], "new_policies": [], "old_policies": list(list_members), "list": list_name_, "policy_count": 0})
+    if not pv["ok"]:
+        return out
+    if not design.get("rules"):
+        out["ok"] = False
+        out["errors"] = ["Keep at least one rule; to drop all rules, delete the UNP instead."]
+        return out
+    tag = "" if any(re.match(rf"^{re.escape(unp[:POLICY_NAME_MAX - 4])}-r\d{{2}}", m) for m in list_members) else "r"
+    keep = [q for q in pv["requests"] if not q["path"].endswith(("/unified-policy-lists", "/arps"))]
+    for q in keep:
+        pol = (q.get("body") or {}).get("policy")
+        if pol:
+            old = pol["name"]
+            pol["name"] = _retag(old, unp, tag)
+            q["purpose"] = q["purpose"].replace(old, pol["name"])
+            out["new_policies"].append(pol["name"])
+    org = ctx.get("org_id") or "{orgId}"
+    base = f"/ov/v1/organizations/{org}/network-configuration"
+    keep.append({"method": "PUT", "path": f"{base}/unified-policy-lists",
+                 "purpose": f"Point {list_name_} at the {len(out['new_policies'])} new rules (replacing {len(list_members)})",
+                 "body": {"policyList": {"name": list_name_, "policies": out["new_policies"]}}})
+    shared = shared or set()
+    made_set = set(made)
+    by = {p.get("name"): p for p in live}
+    foreign = [n for n in list_members if n not in made_set]
+    if foreign:
+        out["warnings"].append(f"Not made by the designer, so taken out of {list_name_} but not deleted: {', '.join(foreign)}.")
+    old = [n for n in list_members if n in made_set and n not in shared]
+    ids = [(by.get(n) or {}).get("id") for n in old]
+    ids = [int(i) if str(i).isdigit() else i for i in ids if i is not None]
+    if ids:
+        keep.append({"method": "DELETE", "path": f"{base}/unified-policies",
+                     "purpose": f"Delete the {len(ids)} old switch rule{'s' if len(ids) > 1 else ''}", "body": {"ids": ids}})
+    out["requests"] = keep
+    out["policy_count"] = len(out["new_policies"])
+    out["notes"] = [n for n in out["notes"] or [] if not n.startswith("Changes reach")] + [
+        f"{len(list_members)} switch rules now; {len(out['new_policies'])} after the rebuild. The UNP and its VLAN don't change.",
+        "Changes reach the switches at their next rediscovery, which can take up to an hour."]
+    return out
 
 
 def build_remove(live: list[dict], list_members: list[str], names: list[str], list_name_: str, org: str,
@@ -701,9 +831,11 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
     pv = build_preview({**design, "rules": new_rules, "default_deny": False}, sub)
     out["errors"] = pv["errors"]
     out["warnings"] = [w for w in pv["warnings"] if w.startswith("Rule ")]
-    out["notes"] = [n for n in pv["notes"] if n.startswith("Rule ") or "service port" in n]
+    out["notes"] = [n for n in pv["notes"] if n.startswith("Rule ") or "service port" in n or "IP group" in n]
+    out["ip_group"] = pv.get("ip_group")
     if out["errors"]:
         return out
+    groups = [q for q in pv["requests"] if q["path"].endswith("/ip-groups")]
     ports = [q for q in pv["requests"] if q["path"].endswith("/service-ports")]
     pols = [q for q in pv["requests"] if q["path"].endswith("/unified-policies")]
 
@@ -750,7 +882,7 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
     out["notes"].append("Changes reach the switches at their next rediscovery, which can take up to an hour.")
     org = ctx.get("org_id") or "{orgId}"
     members = [*list_members, *new_names]
-    out["requests"] = [*ports, *pols, {
+    out["requests"] = [*groups, *ports, *pols, {
         "method": "PUT", "path": f"/ov/v1/organizations/{org}/network-configuration/unified-policy-lists",
         "purpose": f"Add the {len(new_names)} new rule{'s' if len(new_names) > 1 else ''} to the policy list {list_name_}",
         "body": {"policyList": {"name": list_name_, "policies": members}}}]
@@ -763,10 +895,12 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
 
 def created_names(preview: dict) -> dict:
     """What a preview's requests create, by name: {arp, list, policies, ports}."""
-    out: dict[str, Any] = {"arp": None, "list": None, "policies": [], "ports": []}
+    out: dict[str, Any] = {"arp": None, "list": None, "policies": [], "ports": [], "groups": []}
     for q in preview.get("requests") or []:
         b = q.get("body") or {}
-        if "arp" in b:
+        if q["path"].endswith("/ip-groups"):
+            out["groups"].append(b.get("name"))
+        elif "arp" in b:
             out["arp"] = b["arp"].get("arpName")
         elif "policyList" in b:
             out["list"] = b["policyList"].get("name")
@@ -854,9 +988,13 @@ def _shadowed(rules: list[dict], gw_ip, ha_ip, nets: dict, iana: dict, extra: di
 
 
 def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int] | None, action: str,
-            dst: ipaddress.IPv4Network | None, why: str, tail: str = "rule", inbound: bool = False) -> dict:
+            dst: ipaddress.IPv4Network | None, why: str, tail: str = "rule", inbound: bool = False,
+            group: dict | None = None) -> dict:
     cond: dict[str, Any] = {}
-    if dst is not None and dst.prefixlen:
+    if group is not None:
+        # Matches a rule hand-built in Cirrus with an existing IP group ("private-subnets"), as read back.
+        cond["l3Ips"] = {"useExistingDstIpGroup": True, "dstIpGroup": _group_ref(group)}
+    elif dst is not None and dst.prefixlen:
         addr, mask = _mask(dst)
         cond["l3Ips"] = {"dstIpAddress": addr, "dstMask": mask}
     if svc["proto"] == "ICMP":

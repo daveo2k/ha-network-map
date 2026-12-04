@@ -367,6 +367,11 @@ class CirrusClient:
     async def get_unified_policies(self, org_id: str) -> list[dict]:
         return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/unified-policies/all", optional=True) or []
 
+    async def get_ip_groups(self, org_id: str) -> list[dict]:
+        """Cirrus IP groups (named sets of address ranges that switch rules can match on)."""
+        rows = await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/configuration-groups/ip-groups", optional=True) or []
+        return [(r.get("ipGroup") if isinstance(r.get("ipGroup"), dict) else r) for r in rows if isinstance(r, dict)]
+
     async def get_policy_lists(self, org_id: str) -> list[dict]:
         return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/unified-policy-lists/all", optional=True) or []
 

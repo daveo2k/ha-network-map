@@ -141,6 +141,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_load)
     websocket_api.async_register_command(hass, ws_unp_design_append)
     websocket_api.async_register_command(hass, ws_unp_design_remove)
+    websocket_api.async_register_command(hass, ws_unp_design_rebuild)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
     websocket_api.async_register_command(hass, ws_ssid_inventory)
     _register_services(hass)
@@ -998,7 +999,30 @@ async def ws_unp_design_append(hass: HomeAssistant, connection: websocket_api.Ac
 
 @websocket_api.require_admin
 @websocket_api.websocket_command(
-    {vol.Required("type"): "ovcirrus/unp_design_remove", vol.Required("entry_id"): str, vol.Required("name"): str,
+    {vol.Required("type"): "ovcirrus/unp_design_rebuild", vol.Required("entry_id"): str, vol.Required("name"): str,
+     vol.Optional("rules"): [dict], vol.Optional("default_deny"): bool, vol.Optional("confirm"): str}
+)
+@websocket_api.async_response
+async def ws_unp_design_rebuild(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Preview rebuilding a designed UNP's policy list (from its design or edited rules); with `confirm`
+    repeating its name, do it (a write). The UNP itself is not changed."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    if "confirm" in msg and msg["confirm"] != msg["name"]:
+        connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
+        return
+    try:
+        connection.send_result(msg["id"], await coordinator.async_designer_rebuild(
+            msg["name"], msg.get("rules"), msg.get("default_deny"), apply="confirm" in msg))
+    except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
+        connection.send_error(msg["id"], "cirrus_error", str(err))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/unp_design_remove",vol.Required("entry_id"): str, vol.Required("name"): str,
      vol.Required("policies"): [str], vol.Optional("confirm"): str}
 )
 @websocket_api.async_response
