@@ -144,6 +144,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_rebuild)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
     websocket_api.async_register_command(hass, ws_ssid_inventory)
+    websocket_api.async_register_command(hass, ws_service_probe)
     _register_services(hass)
     return True
 
@@ -1076,6 +1077,37 @@ async def ws_unp_policy_inspect(hass: HomeAssistant, connection: websocket_api.A
             out["custom_service_ports"] = [{"error": str(err)}]
         out["group_rules"] = [r for r in rows if (((r.get("policy") or r).get("condition") or {}).get("l4Services") or {}).get("serviceGroup")
                               or (((r.get("policy") or r).get("condition") or {}).get("l4Services") or {}).get("service")]
+    connection.send_result(msg["id"], out)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/service_probe", vol.Required("entry_id"): str,
+     vol.Required("method"): vol.In(["POST", "PUT", "DELETE"]), vol.Required("kind"): vol.In(["service-groups", "policy-services"]),
+     vol.Required("body"): dict}
+)
+@websocket_api.async_response
+async def ws_service_probe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """One change to Cirrus service groups or policy services, sent as given, then both read back. Used to learn
+    the write shapes before the designer builds them; scoped to these two endpoints only."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    org = coordinator.org_id
+    out: dict = {"sent": {"method": msg["method"], "kind": msg["kind"], "body": msg["body"]}}
+    try:
+        out["result"] = await coordinator.client.send(
+            msg["method"], f"/ov/v1/organizations/{org}/network-configuration/{msg['kind']}", msg["body"])
+        out["ok"] = True
+    except Exception as err:  # noqa: BLE001 - the error text is the finding
+        out["ok"], out["error"] = False, str(err)
+    for key, call in (("service_groups", coordinator.client.get_service_groups),
+                      ("policy_services", coordinator.client.get_policy_services)):
+        try:
+            out[key] = await call(org)
+        except Exception as err:  # noqa: BLE001 - report it in place
+            out[key] = [{"error": str(err)}]
     connection.send_result(msg["id"], out)
 
 
