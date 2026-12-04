@@ -272,6 +272,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self._groups: tuple[float, list] | None = None  # (fetched at, device groups) for the UNP designer
         self._svc_ports: tuple[float, list | None] | None = None  # (fetched at, Cirrus service ports or None)
         self._ipgroups: tuple[float, list | None] | None = None  # (fetched at, Cirrus IP groups or None)
+        self._svcgroups: tuple[float, dict] | None = None  # (fetched at, {service_groups, policy_services})
         self._cache = CirrusData()
         self._scanning: set[str] = set()
         opts = entry.options
@@ -1303,7 +1304,23 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             "service_ports": ports or designer.CIRRUS_DEFAULT_PORTS,
             "service_ports_live": ports is not None,
             "ip_groups": await self._ip_groups(),
+            **await self._svc_catalog(),
         }
+
+    async def _svc_catalog(self) -> dict:
+        """Cirrus's service groups and policy services, re-read every 5 minutes; None for each that can't be read
+        (the designer then won't create a group, but can't name an existing one either)."""
+        now = time.monotonic()
+        if self._svcgroups is None or now - self._svcgroups[0] > 300:
+            out: dict = {}
+            for key, call in (("service_groups", self.client.get_service_groups), ("policy_services", self.client.get_policy_services)):
+                try:
+                    out[key] = await call(self.org_id)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Could not read Cirrus %s: %s", key, err)
+                    out[key] = None
+            self._svcgroups = (now, out)
+        return self._svcgroups[1]
 
     async def _ip_groups(self) -> list[dict] | None:
         """Cirrus IP groups, re-read every 5 minutes; None when they can't be read (the designer then writes one
@@ -1327,7 +1344,32 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         grp = l3.get("dstIpGroup")
         if isinstance(grp, dict) and "id" not in grp and grp.get("name") in state.get("groups", {}):
             l3["dstIpGroup"] = designer._group_ref(state["groups"][grp["name"]])
+        # A policy service names its service port by id (as the one tested live did); a port made earlier in
+        # this run has no id until Cirrus is read again.
+        dsp = body.get("dstServicePort") if q["path"].endswith("/policy-services") else None
+        if isinstance(dsp, dict) and not dsp.get("id"):
+            if "ports" not in state:
+                state["ports"] = await self.client.get_service_ports(self.org_id)
+            want = (str(dsp.get("protocol") or "").upper(), int(dsp["startPort"]), int(dsp.get("endPort") or dsp["startPort"]))
+            hit = next((p for p in state["ports"] if p.get("name") == dsp.get("name") and designer._sp_key(p) == want), None) \
+                or next((p for p in state["ports"] if designer._sp_key(p) == want), None)
+            if hit and hit.get("id") is not None:
+                dsp["id"] = str(hit["id"])
+        l4 = ((body.get("policy") or {}).get("condition") or {}).get("l4Services") or {}
+        sgr = l4.get("serviceGroup")
+        full_sg = None
+        if isinstance(sgr, dict):
+            if "sgroups" not in state or sgr.get("name") not in state["sgroups"]:
+                state["sgroups"] = {g.get("name"): g for g in await self.client.get_service_groups(self.org_id) if isinstance(g, dict)}
+            full_sg = state["sgroups"].get(sgr.get("name"))
+            if full_sg and not sgr.get("id"):
+                sgr["id"] = full_sg.get("id")
         bodies = [body]
+        if full_sg:
+            # Fallback: the group as a hand-built rule carries it (the whole group, again under "data").
+            pol = body["policy"]
+            bodies.append({"policy": {**pol, "condition": {**pol["condition"], "l4Services": {
+                **l4, "serviceGroup": {**full_sg, "data": full_sg, "type": "USE_EXISTING"}}}}})
         if q["method"] == "PUT" and "policyList" in body and state.get("list_id") is not None:
             bodies.append({"policyList": {**body["policyList"], "id": state["list_id"]}})
         if isinstance(l3.get("dstIpGroup"), dict):
@@ -1353,6 +1395,13 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             for g in await self.client.get_ip_groups(self.org_id):
                 if g.get("name") == body.get("name"):
                     state.setdefault("groups", {})[g["name"]] = g
+        if q["method"] == "POST" and q["path"].endswith(("/service-ports", "/policy-services", "/service-groups")):
+            self._svcgroups = None
+            if q["path"].endswith("/service-ports"):
+                self._svc_ports = None
+                state.pop("ports", None)
+            elif q["path"].endswith("/service-groups"):
+                state.pop("sgroups", None)
 
     async def _service_ports(self) -> list | None:
         """Cirrus's service ports, re-read every 10 minutes; None when Cirrus won't serve them to this account."""
@@ -1368,8 +1417,9 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
 
     async def async_designer_options(self) -> dict:
         ctx = await self._designer_ctx()
-        return {**{k: v for k, v in ctx.items() if k not in ("iana", "org_id", "service_ports")},
-                "services": designer.catalogue(ctx["service_ports"]),
+        return {**{k: v for k, v in ctx.items() if k not in ("iana", "org_id", "service_ports", "policy_services", "service_groups", "ip_groups")},
+                "services": [*designer.sg_catalogue(ctx.get("service_groups")), *designer.catalogue(ctx["service_ports"])],
+                "service_groups_live": ctx.get("service_groups") is not None,
                 "templates": designer.TEMPLATES, "dest_kinds": designer.DEST_KINDS,
                 "created": [{"name": n, "created": r.get("created"), "rules": len(r.get("policies") or [])}
                             for n, r in self.store.designed_unps.items()]}
@@ -1391,10 +1441,9 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if clash:
             return {"ok": False, "steps": [], "errors": [f"Cirrus already has a policy or list called {', '.join(clash)}; pick another UNP name."]}
         steps: list[dict] = []
-        done = {"arp": None, "list": None, "policies": [], "ports": [], "groups": []}
+        done = {"arp": None, "list": None, "policies": [], "ports": [], "groups": [], "policy_services": [], "service_groups": []}
         state: dict = {}
         for q in pv["requests"]:
-            body = q["body"]
             try:
                 await self._designer_send(q, state)
             except Exception as err:  # noqa: BLE001 - report it and undo what this call created
@@ -1409,19 +1458,10 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 return {"ok": False, "steps": steps, "undo": undo,
                         "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}"]}
             steps.append({"purpose": q["purpose"], "ok": True})
-            if q["path"].endswith("/ip-groups"):
-                done["groups"].append(body.get("name"))
-            elif "arp" in body:
-                done["arp"] = made["arp"]
-            elif "policyList" in body:
-                done["list"] = made["list"]
-            elif "policy" in body:
-                done["policies"].append(body["policy"]["name"])
-            else:
-                done["ports"].append(body.get("name"))
-        # IP groups are kept as "ip_groups": like service ports they may be shared, so deleting the UNP leaves them.
-        groups = done.pop("groups")
-        self.store.designed_unps[made["arp"]] = {**done, "ip_groups": groups, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            designer.track_done(done, q, made)
+        # IP groups, policy services and service groups are kept under other keys: like service ports they may be
+        # shared, so deleting the UNP leaves them (only an undo, which passes "groups" etc., deletes them).
+        self.store.designed_unps[made["arp"]] = {**designer.keep_record(done), "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                                  "design": design}
         await self.store.async_save()
         self._topology_at = 0.0  # UNPs are re-read with the topology; without this the designer sees the old list
@@ -1505,7 +1545,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         members = [m for m in members if m]
         return [by_name[m] for m in members if m in by_name], members, row, by_name
 
-    async def async_designer_append(self, name: str, rules: list[dict], apply: bool = False) -> dict:
+    async def async_designer_append(self, name: str, rules: list[dict], apply: bool = False,
+                                    service_groups: list[dict] | None = None) -> dict:
         """Add rules to a UNP this designer made: new policies, then the policy list updated to include them.
         Existing rules are left alone. Built here from the stored design (never from the browser). Without apply
         it only previews. If Cirrus refuses a step, the new policies already created are deleted again."""
@@ -1514,6 +1555,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             return {"ok": False, "errors": [f"{name} wasn't fully created by this designer (with a policy list), so rules can't be added here."],
                     "steps": [], "requests": []}
         design = {**rec["design"], "name": name}
+        if service_groups is not None:
+            design["service_groups"] = service_groups
         live, members, row, by_name = await self._designer_live_list(rec["list"])
         if row is None:
             return {"ok": False, "errors": [f"The policy list {rec['list']} isn't in Cirrus any more."], "steps": [], "requests": []}
@@ -1524,34 +1567,29 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if clash:
             return {**pv, "ok": False, "steps": [], "errors": [f"Cirrus already has a policy called {', '.join(clash)}."]}
         steps: list[dict] = []
-        made: list[str] = []
-        ports: list[str] = []
-        groups: list[str] = []
+        done: dict = {"arp": None, "list": None, "policies": [], "ports": [], "groups": [], "policy_services": [], "service_groups": []}
         state = {"list_id": designer.row_name_id(row)[1]}
         for q in pv["requests"]:
-            body = q["body"]
             try:
                 await self._designer_send(q, state)
             except Exception as err:  # noqa: BLE001 - report it, undo below
                 _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
                 steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
-                undo = await self._designer_remove({"arp": None, "list": None, "policies": made, "ports": ports, "groups": groups})
+                undo = await self._designer_remove(done)
                 return {**pv, "ok": False, "steps": steps, "undo": undo,
                         "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}"]}
             steps.append({"purpose": q["purpose"], "ok": True})
-            if q["path"].endswith("/ip-groups"):
-                groups.append(body.get("name"))
-            elif "policy" in body:
-                made.append(body["policy"]["name"])
-            elif "policyList" not in body:
-                ports.append(body.get("name"))
+            designer.track_done(done, q)
+        made = done["policies"]
         # Record what was added, with the rules in design order (above a final block-everything rule, if any).
         old = list(design.get("rules") or [])
         at = len(old) - 1 if old and designer._is_block_all(old[-1]) else len(old)
-        rec["design"] = {**rec["design"], "rules": [*old[:at], *rules, *old[at:]]}
-        rec["policies"] = [*(rec.get("policies") or []), *made]
-        rec["ports"] = [*(rec.get("ports") or []), *ports]
-        rec["ip_groups"] = [*(rec.get("ip_groups") or []), *groups]
+        new_rec = designer.keep_record({k: v for k, v in done.items() if k not in ("arp", "list")}, rec)
+        new_rec["design"] = {**rec["design"], "rules": [*old[:at], *rules, *old[at:]]}
+        if service_groups is not None:
+            new_rec["design"]["service_groups"] = service_groups
+        rec.clear()
+        rec.update(new_rec)
         await self.store.async_save()
         # Read the new rules back, so a field Cirrus ignored (srcPortRange on the first inbound rule) shows up now.
         _, members_after, _, by_after = await self._designer_live_list(rec["list"])
@@ -1563,7 +1601,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         return {**pv, "ok": True, "steps": steps, "errors": [], "name": name, "read_back": read_back}
 
     async def async_designer_rebuild(self, name: str, rules: list[dict] | None = None, default_deny: bool | None = None,
-                                     apply: bool = False) -> dict:
+                                     apply: bool = False, service_groups: list[dict] | None = None) -> dict:
         """Rebuild the policy list of a UNP this designer made from its design (or from edited rules): new switch
         rules first, then the list pointed at them in one update, then the old rules deleted. The UNP, its VLAN and
         its assignments stay. Without apply it only previews. A refused step before the list update undoes what
@@ -1577,6 +1615,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             design["rules"] = rules
         if default_deny is not None:
             design["default_deny"] = default_deny
+        if service_groups is not None:
+            design["service_groups"] = service_groups
         live, members, row, by_name = await self._designer_live_list(rec["list"])
         if row is None:
             return {"ok": False, "errors": [f"The policy list {rec['list']} isn't in Cirrus any more."], "steps": [], "requests": []}
@@ -1595,40 +1635,34 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if clash:
             return {**pv, "ok": False, "steps": [], "errors": [f"Cirrus already has a policy called {', '.join(clash)}."]}
         steps: list[dict] = []
-        made: list[str] = []
-        ports: list[str] = []
-        groups: list[str] = []
+        done: dict = {"arp": None, "list": None, "policies": [], "ports": [], "groups": [], "policy_services": [], "service_groups": []}
         state = {"list_id": designer.row_name_id(row)[1]}
         switched = False
         for q in pv["requests"]:
-            body = q["body"]
             try:
                 await self._designer_send(q, state)
             except Exception as err:  # noqa: BLE001 - report it; undo if the list still uses the old rules
                 _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
                 steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
                 if not switched:
-                    undo = await self._designer_remove({"arp": None, "list": None, "policies": made, "ports": ports, "groups": groups})
+                    undo = await self._designer_remove(done)
                     return {**pv, "ok": False, "steps": steps, "undo": undo,
                             "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}. The list still uses its old rules."]}
                 pv["warnings"].append("The list now uses the new rules, but Cirrus didn't delete the old ones; they no longer apply.")
                 break
             steps.append({"purpose": q["purpose"], "ok": True})
-            if q["path"].endswith("/ip-groups"):
-                groups.append(body.get("name"))
-            elif q["method"] == "PUT":
+            if q["method"] == "PUT":
                 switched = True
-            elif "policy" in body:
-                made.append(body["policy"]["name"])
-            elif q["method"] == "POST":
-                ports.append(body.get("name"))
-        rec["design"] = {k: v for k, v in design.items() if k != "name"}
+            designer.track_done(done, q)
+        made = done["policies"]
         # Old rules Cirrus wouldn't delete stay on the record, so deleting the UNP later still cleans them up.
         leftover = [] if all(s["ok"] for s in steps) else [n for n in pv["old_policies"] if n in made_names and n not in shared]
-        rec["policies"] = [*made, *leftover]
-        rec["ports"] = [*(rec.get("ports") or []), *ports]
-        rec["ip_groups"] = [*(rec.get("ip_groups") or []), *groups]
-        rec.pop("removed", None)
+        new_rec = designer.keep_record({k: v for k, v in done.items() if k not in ("arp", "list", "policies")}, rec)
+        new_rec["design"] = {k: v for k, v in design.items() if k != "name"}
+        new_rec["policies"] = [*made, *leftover]
+        new_rec.pop("removed", None)
+        rec.clear()
+        rec.update(new_rec)
         await self.store.async_save()
         live_after, members_after, _, _ = await self._designer_live_list(rec["list"])
         read_back = [{"name": p.get("name"), "precedence": p.get("precedence"), "text": designer.describe_policy(p)}
@@ -1705,6 +1739,18 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                            {"ids": [int(i) if str(i).isdigit() else i for i in ids]})
             if len(ids) < len(want):
                 out.append({"purpose": f"{len(want) - len(ids)} of {len(want)} switch rules were already gone from Cirrus", "ok": True})
+        # Only an undo passes these (made moments ago by the failed run): groups first, then the policy services
+        # in them (Cirrus deletes by id; confirmed live for both). A UNP's record keeps them under *_made instead.
+        for key, kind, getter in (("service_groups", "service-groups", "get_service_groups"),
+                                  ("policy_services", "policy-services", "get_policy_services")):
+            if made.get(key):
+                want = set(made[key])
+                ids = [x.get("id") for x in await getattr(self.client, getter)(self.org_id)
+                       if isinstance(x, dict) and x.get("name") in want and x.get("id") is not None]
+                if ids:
+                    await step(f"Delete the {kind.replace('-', ' ')[:-1]}{'s' if len(ids) > 1 else ''} {', '.join(sorted(want))}",
+                               "DELETE", f"{base}/{kind}", {"ids": ids})
+                self._svcgroups = None
         if made.get("ports"):
             out.append({"purpose": f"Kept service port{'s' if len(made['ports']) > 1 else ''} {', '.join(made['ports'])} (harmless, may be shared)", "ok": True})
         if made.get("groups"):

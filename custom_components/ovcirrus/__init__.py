@@ -980,7 +980,7 @@ async def ws_unp_design_load(hass: HomeAssistant, connection: websocket_api.Acti
 @websocket_api.require_admin
 @websocket_api.websocket_command(
     {vol.Required("type"): "ovcirrus/unp_design_append", vol.Required("entry_id"): str, vol.Required("name"): str,
-     vol.Required("rules"): [dict], vol.Optional("confirm"): str}
+     vol.Required("rules"): [dict], vol.Optional("service_groups"): [dict], vol.Optional("confirm"): str}
 )
 @websocket_api.async_response
 async def ws_unp_design_append(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
@@ -993,7 +993,8 @@ async def ws_unp_design_append(hass: HomeAssistant, connection: websocket_api.Ac
         connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
         return
     try:
-        connection.send_result(msg["id"], await coordinator.async_designer_append(msg["name"], msg["rules"], apply="confirm" in msg))
+        connection.send_result(msg["id"], await coordinator.async_designer_append(
+            msg["name"], msg["rules"], apply="confirm" in msg, service_groups=msg.get("service_groups")))
     except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
         connection.send_error(msg["id"], "cirrus_error", str(err))
 
@@ -1001,7 +1002,8 @@ async def ws_unp_design_append(hass: HomeAssistant, connection: websocket_api.Ac
 @websocket_api.require_admin
 @websocket_api.websocket_command(
     {vol.Required("type"): "ovcirrus/unp_design_rebuild", vol.Required("entry_id"): str, vol.Required("name"): str,
-     vol.Optional("rules"): [dict], vol.Optional("default_deny"): bool, vol.Optional("confirm"): str}
+     vol.Optional("rules"): [dict], vol.Optional("default_deny"): bool, vol.Optional("service_groups"): [dict],
+     vol.Optional("confirm"): str}
 )
 @websocket_api.async_response
 async def ws_unp_design_rebuild(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
@@ -1016,7 +1018,8 @@ async def ws_unp_design_rebuild(hass: HomeAssistant, connection: websocket_api.A
         return
     try:
         connection.send_result(msg["id"], await coordinator.async_designer_rebuild(
-            msg["name"], msg.get("rules"), msg.get("default_deny"), apply="confirm" in msg))
+            msg["name"], msg.get("rules"), msg.get("default_deny"), apply="confirm" in msg,
+            service_groups=msg.get("service_groups")))
     except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
         connection.send_error(msg["id"], "cirrus_error", str(err))
 

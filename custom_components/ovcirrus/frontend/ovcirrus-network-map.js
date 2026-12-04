@@ -2861,7 +2861,7 @@ class OvCirrusNetworkMap extends HTMLElement {
   async _openDesigner() {
     const site = this._sites?.[this._siteIdx];
     if (!site) return;
-    this._des = { form: { name: "", vlan: "", targets: [], rules: [], template: "", default_deny: true }, opts: null, preview: null, busy: true, err: null, find: { q: "", hits: null } };
+    this._des = { form: { name: "", vlan: "", targets: [], rules: [], template: "", default_deny: true, service_groups: [] }, opts: null, preview: null, busy: true, err: null, find: { q: "", hits: null } };
     this._render();
     try {
       this._des.opts = await this._hass.callWS({ type: "ovcirrus/unp_design_options", entry_id: site.entry_id });
@@ -2882,7 +2882,18 @@ class OvCirrusNetworkMap extends HTMLElement {
     const d = this._des, f = d.form, o = d.opts || { services: [], templates: [], networks: [], targets: [], dest_kinds: {} };
     const opt = (v, label, sel, extra = "") => `<option value="${esc(v)}"${sel ? " selected" : ""}${extra}>${esc(label)}</option>`;
     const groups = {};
-    o.services.forEach((s) => (groups[s.group] = groups[s.group] || []).push(s));
+    // Service groups defined in this design come first (unless Cirrus already lists one by that name).
+    const sgs = f.service_groups || [];
+    const mine = sgs.filter((g) => g.name && !o.services.some((s) => s.id === `sg:${g.name}`))
+      .map((g) => ({ id: `sg:${g.name}`, name: g.name, proto: "GROUP", ports: `${(g.services || []).length} service${(g.services || []).length === 1 ? "" : "s"}`, group: "Service groups in this design" }));
+    [...mine, ...o.services].forEach((s) => (groups[s.group] = groups[s.group] || []).push(s));
+    const groupable = o.services.filter((s) => ["TCP", "UDP", "TCP/UDP"].includes(s.proto) && s.ports);
+    const sgEditor = sgs.length
+      ? sgs.map((g, gi) => `<div class="dessg"><input data-dessg="${gi}" maxlength="32" placeholder="Group name, e.g. Web" value="${esc(g.name || "")}">
+          ${(g.services || []).map((sid, j) => { const s = o.services.find((x) => x.id === sid); return `<span class="zchip">${esc(s ? this._desSvcLabel(s) : sid)} <button type="button" class="act ghost" data-dessgrm="${gi}:${j}" title="Take it out of the group">✕</button></span>`; }).join("")}
+          <select data-dessgadd="${gi}">${opt("", "Add a service…", true)}${groupable.filter((s) => !(g.services || []).includes(s.id)).map((s) => opt(s.id, this._desSvcLabel(s), false)).join("")}</select>
+          <button type="button" class="act ghost" data-dessgdel="${gi}" title="Delete this group from the design">✕</button></div>`).join("")
+      : `<div class="muted">None yet. A group bundles TCP and UDP services (HTTP, HTTPS, DNS…) so one rule covers them all, instead of one switch rule per port.</div>`;
     const svcSelect = (r, i) =>
       `<select data-desrule="${i}" data-desk="service">${opt("any", "Anything (all traffic)", r.service === "any")}${opt("custom", "Custom protocol / port…", r.service === "custom")}${Object.entries(groups)
         .map(([g, list]) => `<optgroup label="${esc(g)}">${list.map((s) => opt(s.id, this._desSvcLabel(s), r.service === s.id)).join("")}</optgroup>`)
@@ -2912,7 +2923,7 @@ class OvCirrusNetworkMap extends HTMLElement {
                  <input data-desrule="${i}" data-desk="cname" placeholder="Name (optional)" value="${esc(r.custom?.name || "")}"></div>`
               : ""
           }${
-            r.service && r.service !== "any" && (o.services.find((s) => s.id === r.service)?.proto || r.custom?.proto || "TCP") !== "ICMP"
+            r.service && r.service !== "any" && !r.service.startsWith("sg:") && (o.services.find((s) => s.id === r.service)?.proto || r.custom?.proto || "TCP") !== "ICMP"
               ? `<div class="desinline"><label class="check" title="Lets the destination open connections to this port on the device (SSH, VNC…). The switch only sees the device's traffic, so this matches its replies by source port."><input type="checkbox" data-desrule="${i}" data-desk="inbound" ${r.inbound ? "checked" : ""}> Inbound: destination connects in</label></div>`
               : ""
           }<div class="desinline"><input data-desrule="${i}" data-desk="rname" maxlength="14" placeholder="Rule name (auto: to-service)" title="Names the switch rules in Cirrus, after the UNP name and number (22 characters in all)" value="${esc(r.name || "")}"></div></td>
@@ -2998,6 +3009,8 @@ class OvCirrusNetworkMap extends HTMLElement {
           .join("")}${f.vlan && !vlanNets.some((n) => String(n.vlan) === String(f.vlan)) ? opt(f.vlan, `${f.vlan} (not on the gateway)`, true) : ""}${opt("other", "Another VLAN number…", false)}</select></label>
         <label>Start from<select data-destemplate>${opt("", "Pick a template…", !f.template)}${o.templates.map((t) => opt(t.id, t.name, f.template === t.id, ` title="${esc(t.description)}"`)).join("")}</select></label>
         <div class="destargets"><div class="sublabel">Apply to</div>${targets || `<span class="muted">${d.busy ? "Loading…" : "No switches or AP groups known."}</span>`}</div>`}
+        <div class="desrules"><div class="sublabel">Service groups <span class="muted">made in Cirrus (with a policy service per port) when a rule uses one${o.service_groups_live === false ? "; Cirrus's groups couldn't be read, so none can be made now" : ""}</span></div>
+          ${sgEditor}<div class="row"><button type="button" class="act ghost" data-dessgnew>New service group</button></div></div>
         <div class="desrules"><div class="sublabel">Access rules <span class="muted">checked top to bottom; the first that matches decides</span></div>
           ${f.rules.length ? `<table class="iptable destable"><colgroup><col style="width:28px"><col style="width:84px"><col style="width:92px"><col><col style="width:34%"><col style="width:96px"></colgroup><thead><tr><th class="num">#</th><th class="num" title="The number each switch rule gets in Cirrus. Higher wins: when several rules match, the switch applies the one with the highest number. Move rules with ↑ ↓ to change it.">Precedence</th><th>Action</th><th>Service</th><th>To</th><th></th></tr></thead><tbody>${ruleRows}${denyRow}</tbody></table>` : `<div class="muted">No rules: the UNP only sets the VLAN (as your UNPs do today).</div>`}
           ${d.append ? "" : `<label class="check desdeny" title="Switches allow anything no rule matches. With this on, a last rule blocks everything your rules don't allow, like a firewall's implicit deny."><input type="checkbox" data-desdeny ${f.default_deny !== false ? "checked" : ""}> Block everything else (like a firewall's implicit deny)</label>`}
@@ -3018,7 +3031,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       d.saved = d.saved || JSON.parse(JSON.stringify(d.form));
       d.rebuild = null;
       d.append = { name, list: res.list, summary: res.summary, rules: res.rules || [], rm: [] };
-      d.form = { ...d.form, name, rules: [], template: "" };
+      d.form = { ...d.form, name, rules: [], template: "", service_groups: JSON.parse(JSON.stringify(res.design?.service_groups || [])) };
       d.preview = d.applyRes = d.numbers = d.rmRes = null;
       d.err = null;
     } catch (err) {
@@ -3146,8 +3159,9 @@ class OvCirrusNetworkMap extends HTMLElement {
   _desCall(site, confirm) {
     const d = this._des, f = d.form;
     const extra = confirm ? { confirm } : {};
-    if (d.append) return { type: "ovcirrus/unp_design_append", entry_id: site.entry_id, name: d.append.name, rules: f.rules, ...extra };
-    if (d.rebuild) return { type: "ovcirrus/unp_design_rebuild", entry_id: site.entry_id, name: d.rebuild.name, rules: f.rules, default_deny: f.default_deny !== false, ...extra };
+    const sg = { service_groups: f.service_groups || [] };
+    if (d.append) return { type: "ovcirrus/unp_design_append", entry_id: site.entry_id, name: d.append.name, rules: f.rules, ...sg, ...extra };
+    if (d.rebuild) return { type: "ovcirrus/unp_design_rebuild", entry_id: site.entry_id, name: d.rebuild.name, rules: f.rules, default_deny: f.default_deny !== false, ...sg, ...extra };
     return { type: "ovcirrus/unp_design_preview", entry_id: site.entry_id, design: this._desDesign() };
   }
 
@@ -3163,7 +3177,8 @@ class OvCirrusNetworkMap extends HTMLElement {
       d.saved = d.saved || JSON.parse(JSON.stringify(d.form));
       d.append = null;
       d.rebuild = { name, list: res.list, count: (res.rules || []).length };
-      d.form = { ...d.form, name, template: "", rules: JSON.parse(JSON.stringify(res.design.rules || [])), default_deny: res.design.default_deny !== false };
+      d.form = { ...d.form, name, template: "", rules: JSON.parse(JSON.stringify(res.design.rules || [])), default_deny: res.design.default_deny !== false,
+                 service_groups: JSON.parse(JSON.stringify(res.design.service_groups || [])) };
       d.preview = d.applyRes = d.numbers = d.rmRes = null;
       d.err = null;
       this._desNumber();
@@ -3175,7 +3190,8 @@ class OvCirrusNetworkMap extends HTMLElement {
 
   _desDesign() {
     const f = this._des.form;
-    return { name: f.name, vlan: f.vlan === "" ? null : f.vlan, targets: f.targets, rules: f.rules, default_deny: f.default_deny !== false };
+    return { name: f.name, vlan: f.vlan === "" ? null : f.vlan, targets: f.targets, rules: f.rules, default_deny: f.default_deny !== false,
+             service_groups: f.service_groups || [] };
   }
 
   // Number the rules as the preview would (precedence per design rule), without showing the whole preview.
@@ -3309,6 +3325,48 @@ class OvCirrusNetworkMap extends HTMLElement {
         else if (k === "rname") r.name = v.trim() || undefined;
         else if (k === "inbound") r.inbound = el.checked || undefined;
         d.form.template = "";
+        dirty();
+      })
+    );
+    const sgList = () => (d.form.service_groups = d.form.service_groups || []);
+    root.querySelector("[data-dessgnew]")?.addEventListener("click", () => {
+      const taken = new Set(sgList().map((g) => g.name));
+      let n = "Web", k = 2;
+      while (taken.has(n) || (d.opts?.services || []).some((s) => s.id === `sg:${n}`)) n = `Web-${k++}`;
+      sgList().push({ name: n, services: [] });
+      dirty();
+    });
+    root.querySelectorAll("[data-dessg]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const g = sgList()[+el.dataset.dessg], v = el.value.trim();
+        if (!g || !v || v === g.name) return this._render();
+        d.form.rules.forEach((r) => { if (r.service === `sg:${g.name}`) r.service = `sg:${v}`; });
+        g.name = v;
+        dirty();
+      })
+    );
+    root.querySelectorAll("[data-dessgadd]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const g = sgList()[+el.dataset.dessgadd];
+        if (!g || !el.value) return;
+        g.services = [...new Set([...(g.services || []), el.value])];
+        dirty();
+      })
+    );
+    root.querySelectorAll("[data-dessgrm]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const [gi, j] = b.dataset.dessgrm.split(":").map(Number), g = sgList()[gi];
+        if (g) g.services.splice(j, 1);
+        dirty();
+      })
+    );
+    root.querySelectorAll("[data-dessgdel]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const g = sgList()[+b.dataset.dessgdel];
+        if (!g) return;
+        const users = d.form.rules.filter((r) => r.service === `sg:${g.name}`).length;
+        if (users && !confirm(`${users} rule(s) use ${g.name}. Delete the group anyway? Those rules will show an error until you pick another service.`)) return;
+        sgList().splice(+b.dataset.dessgdel, 1);
         dirty();
       })
     );
@@ -4938,6 +4996,9 @@ const STYLE = `
   .desrules td { vertical-align:top; }
   .desrules select, .desrules input { max-width:100%; }
   .desinline { display:flex; gap:6px; margin-top:4px; flex-wrap:wrap; }
+  .dessg { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:4px 0; }
+  .dessg > input { width:12em; }
+  .dessg .zchip .act { padding:0 4px; min-width:0; }
   .desinline input { flex:1 1 110px; min-width:0; }
   .desbtns { white-space:nowrap; }
   .desbtns .act { margin:0 2px 0 0; padding:2px 7px; min-width:0; }

@@ -144,6 +144,60 @@ def _group_ref(group: dict) -> dict:
     """How a policy names an IP group: the group as Cirrus reads it back (id once it exists)."""
     return {k: group[k] for k in ("id", "name", "type", "ips") if k in group}
 
+
+# ---------------------------------------------------------------- service groups
+# Cirrus builds them in three layers, all confirmed live (2026-12-04): a service port (a port number), a policy
+# service (one protocol + one destination service port, unique name), and a service group (a named list of
+# policy services, TCP and UDP mixed). A group member must be an existing policy service: Cirrus looks it up by
+# name and refuses a port given directly. A rule names the group in l4Services.serviceGroup (type USE_EXISTING).
+SG_PREFIX = "sg:"
+
+
+def _sp_key(sp: Any) -> tuple[str, int, int] | None:
+    """A service port (as Cirrus reads it back) -> (protocol, start, end)."""
+    if not isinstance(sp, dict):
+        return None
+    try:
+        a = int(sp["startPort"])
+        b = int(sp.get("endPort") or a)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return str(sp.get("protocol") or "").upper(), a, b
+
+
+def _ps_key(ps: Any) -> tuple[str, int, int] | None:
+    """A policy service that matches one destination port range only -> (protocol, start, end); else None."""
+    if not isinstance(ps, dict) or ps.get("srcServicePort"):
+        return None
+    return _sp_key(ps.get("dstServicePort"))
+
+
+def sg_members(group: Any) -> list[tuple[str, int, int]]:
+    """A Cirrus service group's members as (protocol, start, end), in its order."""
+    g = group if isinstance(group, dict) else {}
+    rows = g.get("services") or (g.get("data") or {}).get("services") or []
+    out = []
+    for m in rows:
+        k = _ps_key((m or {}).get("service") or m)
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def ports_text(keys: list[tuple[str, int, int]]) -> str:
+    """[(TCP,80,80),(TCP,443,443),(UDP,53,53)] -> 'TCP 80, 443; UDP 53'."""
+    by: dict[str, list[str]] = {}
+    for p, a, b in keys:
+        by.setdefault(p, []).append(str(a) if a == b else f"{a}-{b}")
+    return "; ".join(f"{p} {', '.join(v)}" for p, v in by.items())
+
+
+def sg_catalogue(groups: list[dict] | None) -> list[dict]:
+    """Cirrus's service groups as designer services (id 'sg:<name>'), for the rule picker."""
+    return [{"id": SG_PREFIX + g["name"], "name": g["name"], "proto": "GROUP", "ports": ports_text(sg_members(g)),
+             "group": "Cirrus service groups", "in_cirrus": True}
+            for g in groups or [] if isinstance(g, dict) and g.get("name")]
+
 # Starting points; each fills the rule list, which can then be edited.
 TEMPLATES: list[dict] = [
     {
@@ -339,6 +393,8 @@ def _svc_label(s: dict) -> str:
         return "anything"
     if s["proto"] == "ICMP":
         return s["name"]
+    if s["proto"] == "GROUP":
+        return f"service group {s['name']}" + (f" ({s['ports']})" if s["ports"] else "")
     if not s["name"]:
         return f"{s['proto']} {s['ports']}"
     return f"{s['name']} ({s['proto']} {s['ports']})" if s["ports"] else s["name"]
@@ -388,6 +444,37 @@ def build_preview(design: dict, ctx: dict) -> dict:
     pgroup, pgroup_new, pgroup_used = None, False, False
     if ctx.get("ip_groups") is not None and design.get("ip_group", True) is not False:
         pgroup, pgroup_new = private_group(ctx["ip_groups"])
+
+    # Service groups a rule can use ("sg:<name>"): Cirrus's own, plus groups defined in the design, which are
+    # created when a rule uses them (or reuse a Cirrus group of that name holding the same ports).
+    cirrus_sgs = {g["name"]: g for g in ctx.get("service_groups") or [] if isinstance(g, dict) and g.get("name")}
+    sgs: dict[str, dict] = {n: {"name": n, "members": [(k, n) for k in sg_members(g)], "cirrus": g, "new": False}
+                            for n, g in cirrus_sgs.items()}
+    for j, sgd in enumerate(design.get("service_groups") or [], 1):
+        gname = str((sgd or {}).get("name") or "").strip()
+        if not gname or not re.fullmatch(r"[A-Za-z0-9_.\- ]+", gname) or len(gname) > NAME_MAX:  # Cirrus allows spaces here
+            errors.append(f"Service group {j}: give it a name of letters, numbers, spaces, '-', '_' or '.' (up to {NAME_MAX}).")
+            continue
+        members: list[tuple[tuple[str, int, int], str]] = []
+        for sid in sgd.get("services") or []:
+            s = _service({"service": sid}, iana, extra)
+            if not s or s["proto"] not in ("TCP", "UDP", "TCP/UDP") or not _ports(s["ports"]):
+                errors.append(f"Service group {gname}: {sid} can't go in a group (only TCP or UDP services with ports).")
+                continue
+            members.extend((k, s["name"]) for k in _parts(s) if k not in [m[0] for m in members])
+        if not members:
+            errors.append(f"Service group {gname}: add at least one service.")
+            continue
+        have = cirrus_sgs.get(gname)
+        if have is not None and set(sg_members(have)) != {m[0] for m in members}:
+            errors.append(f"Cirrus already has a service group called {gname} with other services ({ports_text(sg_members(have))}); rename yours.")
+            continue
+        sgs[gname] = {"name": gname, "members": members, "cirrus": have, "new": have is None}
+    for gname, sg in sgs.items():
+        extra[SG_PREFIX + gname] = {"id": SG_PREFIX + gname, "name": gname, "proto": "GROUP",
+                                    "ports": ports_text([m[0] for m in sg["members"]]), "sg": gname,
+                                    "sg_id": (sg["cirrus"] or {}).get("id")}
+    sg_used: list[str] = []
 
     name = str(design.get("name") or "").strip()
     if not name:
@@ -443,7 +530,13 @@ def build_preview(design: dict, ctx: dict) -> dict:
         if not svc:
             errors.append(f"Rule {i}: unknown service.")
             continue
-        if svc["proto"] not in ("", "ICMP") and svc["id"] != "any":
+        if svc["proto"] == "GROUP":
+            if rule.get("inbound"):
+                errors.append(f"Rule {i}: 'inbound' can't use a service group; add a rule per service instead.")
+                continue
+            if svc["sg"] not in sg_used:
+                sg_used.append(svc["sg"])
+        elif svc["proto"] not in ("", "ICMP") and svc["id"] != "any":
             if svc["proto"] not in ("TCP", "UDP", "TCP/UDP"):
                 errors.append(f"Rule {i}: protocol must be TCP, UDP or TCP/UDP.")
                 continue
@@ -505,7 +598,8 @@ def build_preview(design: dict, ctx: dict) -> dict:
         else:
             summary.append(f"{i}. {'Allow' if action == 'Accept' else 'Block'} {_svc_label(svc)} to {label}")
         # Policy names read destination then service ('NVR-any', 'gw-dns-udp'); a rule's own name replaces both.
-        svc_tok = _slug(svc["name"] if svc["id"] == "custom" and svc["name"] else svc["id"].replace("iana:", "p"))
+        svc_tok = _slug(svc["name"] if (svc["id"] == "custom" and svc["name"]) or svc["proto"] == "GROUP"
+                        else svc["id"].replace("iana:", "p"))
         own = _slug(str(rule.get("name") or "").strip()) if str(rule.get("name") or "").strip() else ""
         split = svc["proto"] == "TCP/UDP"
 
@@ -557,11 +651,16 @@ def build_preview(design: dict, ctx: dict) -> dict:
         summary.append(f"{len(rules) + 1}. Then block everything else (implicit deny)")
     elif not default_deny and not ends_blocked:
         notes.append("Anything not matched by a rule is allowed (the switches' default). Turn on 'Block everything else' for an allow-list.")
+    def in_group(r: dict, port: int) -> bool:  # a rule using a service group that holds this port
+        sid = str(r.get("service") or "")
+        sg = sgs.get(sid[len(SG_PREFIX):]) if sid.startswith(SG_PREFIX) else None
+        return bool(sg) and any(a <= port <= b for (_, a, b), _ in sg["members"])
+
     if rules and (default_deny or ends_blocked):
         allows = [r for r in rules if r.get("action") == "allow"]
-        if not any(r.get("service") in ("dhcp", "any") and (r.get("dest") or {}).get("kind", "any") in ("any", "internet") for r in allows):
+        if not any((r.get("service") in ("dhcp", "any") or in_group(r, 67)) and (r.get("dest") or {}).get("kind", "any") in ("any", "internet") for r in allows):
             warnings.append("Everything else is blocked but no rule allows DHCP to anywhere, so devices won't get an address.")
-        if not any(r.get("service") in ("dns", "dot", "any") for r in allows):
+        if not any(r.get("service") in ("dns", "dot", "any") or in_group(r, 53) or in_group(r, 853) for r in allows):
             warnings.append("Everything else is blocked but no rule allows DNS, so devices can't look up names.")
     if len(policies) > 60:
         warnings.append(f"{len(policies)} switch rules: large lists use more ACL space on the switches and APs.")
@@ -595,6 +694,49 @@ def build_preview(design: dict, ctx: dict) -> dict:
             new_ports[key] = {"name": f"{label} ({a})" if a == b else f"{label} ({a}-{b})", "protocol": key[0],
                               "startPort": a, "endPort": None if a == b else b}
         l4[f"{side}PortName"] = port_idx.get(key) or new_ports[key]["name"]
+
+    # A new service group needs a policy service per port: an existing one matching that one port is reused,
+    # otherwise one is made ('tcp_443'), on a new service port when Cirrus has none for it.
+    new_ps: dict[tuple[str, int, int], dict] = {}
+    new_sg: list[dict] = []
+    live_ps = ctx.get("policy_services")
+    ps_by_key: dict[tuple[str, int, int], str] = {}
+    for ps in live_ps or []:
+        k = _ps_key(ps)
+        if k and ps.get("name"):
+            ps_by_key.setdefault(k, ps["name"])
+    ps_taken = {str((ps or {}).get("name") or "").lower() for ps in live_ps or []}
+    for gname in sg_used:
+        sg = sgs[gname]
+        if not sg["new"]:
+            notes.append(f"Uses the Cirrus service group {gname} ({ports_text([m[0] for m in sg['members']])}).")
+            continue
+        if live_ps is None or ctx.get("service_groups") is None:
+            errors.append(f"Cirrus's policy services or service groups couldn't be read, so {gname} can't be created safely.")
+            continue
+        names = []
+        for key, label in sg["members"]:
+            if key in ps_by_key:
+                names.append(ps_by_key[key])
+                continue
+            if key not in new_ps:
+                proto, a, b = key
+                if key not in port_idx and key not in new_ports:
+                    new_ports[key] = {"name": f"{label} ({a})" if a == b else f"{label} ({a}-{b})", "protocol": proto,
+                                      "startPort": a, "endPort": None if a == b else b}
+                base_n = f"{proto.lower()}_{a}" if a == b else f"{proto.lower()}_{a}-{b}"
+                psn, k2 = base_n, 2
+                while psn.lower() in ps_taken:
+                    psn, k2 = f"{base_n}-{k2}", k2 + 1
+                ps_taken.add(psn.lower())
+                port = port_idx.get(key) or new_ports[key]["name"]
+                new_ps[key] = {"name": psn, "protocol": proto, "childStatus": False,
+                               "dstServicePort": {"name": port, "protocol": proto, "startPort": a, **({"endPort": b} if b != a else {})}}
+            names.append(new_ps[key]["name"])
+        new_sg.append({"name": gname, "services": [{"name": n} for n in names]})
+        reused = sum(1 for k, _ in sg["members"] if k in ps_by_key)
+        notes.append(f"Service group {gname} ({ports_text([m[0] for m in sg['members']])}) is created from {len(names)} policy services"
+                     + (f", {reused} already in Cirrus" if reused else "") + ". It stays in Cirrus if the UNP is deleted, like service ports.")
     if new_ports:
         notes.append(f"{len(new_ports)} service port(s) aren't in Cirrus yet and would be added: "
                      + ", ".join(f"{v['name']} {v['protocol']}" for v in new_ports.values()) + ".")
@@ -613,6 +755,13 @@ def build_preview(design: dict, ctx: dict) -> dict:
         # Cirrus's web app uses /api/organizations/... (not the documented /ov/v1) for service ports.
         requests.append({"method": "POST", "path": f"/organizations/{org}/network-configuration/service-ports",
                          "purpose": f"Add the service port {v['name']} to Cirrus", "body": v})
+    for v in new_ps.values():
+        sp = v["dstServicePort"]
+        requests.append({"method": "POST", "path": f"{base}/policy-services",
+                         "purpose": f"Create the policy service {v['name']} ({sp['name']}, {v['protocol']})", "body": v})
+    for g in new_sg:
+        requests.append({"method": "POST", "path": f"{base}/service-groups",
+                         "purpose": f"Create the service group {g['name']} ({', '.join(s['name'] for s in g['services'])})", "body": g})
     pa = _policy_assignment(targets)
     for p in policies:
         requests.append({"method": "POST", "path": f"{base}/unified-policies", "purpose": f"Switch rule: {p.pop('why')}",
@@ -643,6 +792,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
         "policy_count": len(policies),
         "rule_precedence": rule_prec,
         "ip_group": {"name": pgroup["name"], "create": pgroup_new} if pgroup_used else None,
+        "service_groups": [{"name": n, "create": sgs[n]["new"], "ports": ports_text([m[0] for m in sgs[n]["members"]])} for n in sg_used],
         "requests": requests if not errors else [],
     }
 
@@ -695,7 +845,11 @@ def describe_policy(pol: dict) -> str:
         a, _, b = str(r).partition(":")
         return a if not b or a == b else f"{a}-{b}"
 
-    if l4.get("srcPortRange"):
+    sg = l4.get("serviceGroup")
+    if isinstance(sg, dict) and (sg.get("name") or sg.get("id")):
+        keys = sg_members(sg)
+        svc = f"service group {sg.get('name') or sg.get('id')}" + (f" ({ports_text(keys)})" if keys else "")
+    elif l4.get("srcPortRange"):
         svc = f"replies from {proto} {ports(l4['srcPortRange'])}".replace("  ", " ")
     elif l4.get("dstPortRange"):
         svc = f"{proto} {ports(l4['dstPortRange'])}".strip()
@@ -725,7 +879,7 @@ def build_rebuild(design: dict, live: list[dict], list_members: list[str], made:
     unp = design.get("name") or ""
     sub = {**ctx, "unps": [u for u in ctx.get("unps") or [] if u.lower() != unp.lower()]}
     pv = build_preview(design, sub)
-    out = {k: pv.get(k) for k in ("ok", "errors", "warnings", "notes", "summary", "rule_precedence", "ip_group")}
+    out = {k: pv.get(k) for k in ("ok", "errors", "warnings", "notes", "summary", "rule_precedence", "ip_group", "service_groups")}
     out.update({"requests": [], "new_policies": [], "old_policies": list(list_members), "list": list_name_, "policy_count": 0})
     if not pv["ok"]:
         return out
@@ -831,12 +985,13 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
     pv = build_preview({**design, "rules": new_rules, "default_deny": False}, sub)
     out["errors"] = pv["errors"]
     out["warnings"] = [w for w in pv["warnings"] if w.startswith("Rule ")]
-    out["notes"] = [n for n in pv["notes"] if n.startswith("Rule ") or "service port" in n or "IP group" in n]
+    out["notes"] = [n for n in pv["notes"] if n.startswith("Rule ") or "service port" in n or "IP group" in n or "service group" in n]
     out["ip_group"] = pv.get("ip_group")
+    out["service_groups"] = pv.get("service_groups")
     if out["errors"]:
         return out
     groups = [q for q in pv["requests"] if q["path"].endswith("/ip-groups")]
-    ports = [q for q in pv["requests"] if q["path"].endswith("/service-ports")]
+    ports = [q for q in pv["requests"] if q["path"].endswith(("/service-ports", "/policy-services", "/service-groups"))]
     pols = [q for q in pv["requests"] if q["path"].endswith("/unified-policies")]
 
     # Where they go: below every existing rule, above a final catch-all drop (if the list ends with one).
@@ -893,13 +1048,55 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
     return out
 
 
+def request_kind(q: dict) -> str:
+    """Which record a designer request adds to: groups (IP groups), policy_services, service_groups, ports,
+    policies, list, arp; 'change' for updates and deletes."""
+    path, b = q.get("path") or "", q.get("body") or {}
+    if q.get("method") != "POST":
+        return "change"
+    for suffix, kind in (("/ip-groups", "groups"), ("/policy-services", "policy_services"),
+                         ("/service-groups", "service_groups"), ("/service-ports", "ports")):
+        if path.endswith(suffix):
+            return kind
+    return "arp" if "arp" in b else "list" if "policyList" in b else "policies" if "policy" in b else "ports"
+
+
+def track_done(done: dict, q: dict, made: dict | None = None) -> None:
+    """Note what a request Cirrus accepted created, for undo and for the UNP's record."""
+    kind = request_kind(q)
+    body = q.get("body") or {}
+    if kind == "arp":
+        done["arp"] = (made or {}).get("arp") or body["arp"].get("arpName")
+    elif kind == "list":
+        done["list"] = (made or {}).get("list") or body["policyList"].get("name")
+    elif kind == "policies":
+        done.setdefault("policies", []).append(body["policy"]["name"])
+    elif kind != "change":
+        done.setdefault(kind, []).append(body.get("name"))
+
+
+def keep_record(done: dict, rec: dict | None = None) -> dict:
+    """What a run created -> the UNP's record. IP groups, policy services and service groups go under keys that
+    deleting the UNP leaves alone (like service ports they may be shared); only an undo deletes them."""
+    rec = dict(rec or {})
+    keys = {"groups": "ip_groups", "policy_services": "policy_services_made", "service_groups": "service_groups_made"}
+    for k, v in done.items():
+        if k in keys or k in ("ports", "policies"):
+            key = keys.get(k, k)
+            rec[key] = [*(rec.get(key) or []), *v]
+        else:
+            rec[k] = v
+    return rec
+
+
 def created_names(preview: dict) -> dict:
     """What a preview's requests create, by name: {arp, list, policies, ports}."""
-    out: dict[str, Any] = {"arp": None, "list": None, "policies": [], "ports": [], "groups": []}
+    out: dict[str, Any] = {"arp": None, "list": None, "policies": [], "ports": [], "groups": [],
+                           "policy_services": [], "service_groups": []}
     for q in preview.get("requests") or []:
         b = q.get("body") or {}
-        if q["path"].endswith("/ip-groups"):
-            out["groups"].append(b.get("name"))
+        if request_kind(q) in ("groups", "policy_services", "service_groups"):
+            out[request_kind(q)].append(b.get("name"))
         elif "arp" in b:
             out["arp"] = b["arp"].get("arpName")
         elif "policyList" in b:
@@ -999,6 +1196,10 @@ def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int]
         cond["l3Ips"] = {"dstIpAddress": addr, "dstMask": mask}
     if svc["proto"] == "ICMP":
         cond["l4Services"] = {"protocol": "ICMP"}
+    elif svc["proto"] == "GROUP":
+        # As a rule hand-built in Cirrus with "Web browsing" reads back (less the group copy it embeds); the
+        # coordinator fills in the id of a group created earlier in the same run.
+        cond["l4Services"] = {"serviceGroup": {"name": svc["sg"], "type": "USE_EXISTING", **({"id": svc["sg_id"]} if svc.get("sg_id") else {})}}
     elif proto:
         cond["l4Services"] = {"protocol": proto}
         if rng:
