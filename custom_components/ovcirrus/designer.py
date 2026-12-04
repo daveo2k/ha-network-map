@@ -863,7 +863,7 @@ def describe_policy(pol: dict) -> str:
 def _retag(name: str, unp: str, tag: str) -> str:
     """'Pi-Test-05-lan-ntp' -> 'Pi-Test-r05-lan-ntp' (tag 'r') and back (tag ''), within 22 characters, so a
     rebuilt list's rules can be created before the old ones are deleted."""
-    m = re.match(r"^(.*?)-r?(\d{2})(?:-(.*))?$", name)
+    m = re.match(r"^(.*?)-[a-z]?(\d{2})(?:-(.*))?$", name)
     n, rest = (int(m.group(2)), m.group(3) or "") if m else (0, name)
     num = f"-{tag}{n:02d}"
     base = unp[: POLICY_NAME_MAX - len(num)]
@@ -871,7 +871,7 @@ def _retag(name: str, unp: str, tag: str) -> str:
 
 
 def build_rebuild(design: dict, live: list[dict], list_members: list[str], made: list[str], ctx: dict,
-                  list_name_: str, shared: set[str] | None = None) -> dict:
+                  list_name_: str, shared: set[str] | None = None, taken: set[str] | None = None) -> dict:
     """Rebuild a UNP's policy list from its design: create the new switch rules (with names the live ones don't
     use), point the list at them in one update, then delete the old ones. The UNP itself is left alone.
     live/list_members: the list as Cirrus has it now; made: rule names the designer created; shared: rule names
@@ -887,8 +887,20 @@ def build_rebuild(design: dict, live: list[dict], list_members: list[str], made:
         out["ok"] = False
         out["errors"] = ["Keep at least one rule; to drop all rules, delete the UNP instead."]
         return out
-    tag = "" if any(re.match(rf"^{re.escape(unp[:POLICY_NAME_MAX - 4])}-r\d{{2}}", m) for m in list_members) else "r"
     keep = [q for q in pv["requests"] if not q["path"].endswith(("/unified-policy-lists", "/arps"))]
+    # The first name style (Pi-Test-05, Pi-Test-r05, Pi-Test-s05, ...) that no rule in Cirrus or the list uses,
+    # so the new rules can be created before the old ones are deleted.
+    busy = set(taken or ()) | set(list_members)
+    names = [((q.get("body") or {}).get("policy") or {}).get("name") for q in keep]
+    names = [n for n in names if n]
+    # Alternate with the list's current style first ('' <-> 'r'), as before; then any free letter.
+    now_r = any(re.match(rf"^{re.escape(unp[:POLICY_NAME_MAX - 4])}-r\d{{2}}", m) for m in list_members)
+    order = ("", "s", "t", "u", "v", "w") if now_r else ("r", "s", "t", "u", "v", "w")
+    tag = next((t for t in order if not any(_retag(n, unp, t) in busy for n in names)), None)
+    if tag is None:
+        out["ok"] = False
+        out["errors"] = ["Every spare name style for these rules is taken in Cirrus; delete unused rules first."]
+        return out
     for q in keep:
         pol = (q.get("body") or {}).get("policy")
         if pol:

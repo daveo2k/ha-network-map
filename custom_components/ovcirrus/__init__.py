@@ -145,6 +145,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_rebuild)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
     websocket_api.async_register_command(hass, ws_policy_audit)
+    websocket_api.async_register_command(hass, ws_cirrus_get)
     websocket_api.async_register_command(hass, ws_ssid_inventory)
     websocket_api.async_register_command(hass, ws_service_probe)
     _register_services(hass)
@@ -1114,6 +1115,30 @@ async def ws_service_probe(hass: HomeAssistant, connection: websocket_api.Active
         except Exception as err:  # noqa: BLE001 - report it in place
             out[key] = [{"error": str(err)}]
     connection.send_result(msg["id"], out)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/cirrus_get", vol.Required("entry_id"): str, vol.Required("path"): str,
+     vol.Optional("params"): dict}
+)
+@websocket_api.async_response
+async def ws_cirrus_get(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Any Cirrus API read, GET only, as the integration's account sees it. `{org}` in the path becomes the
+    organisation id. For diagnosing things the integration doesn't read yet; it can't change anything."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    path = msg["path"].replace("{org}", coordinator.org_id).replace("{orgId}", coordinator.org_id)
+    if not path.startswith(("/ov/v1/", "/organizations/")) or ".." in path:
+        connection.send_error(msg["id"], "invalid_path", "Path must start with /ov/v1/ or /organizations/ (the web app routes)")
+        return
+    try:
+        result = await coordinator.client._get(path, msg.get("params"))  # noqa: SLF001 - the client's own GET
+        connection.send_result(msg["id"], {"ok": True, "path": path, "result": result})
+    except Exception as err:  # noqa: BLE001 - the error text is the answer
+        connection.send_result(msg["id"], {"ok": False, "path": path, "error": str(err)})
 
 
 @websocket_api.require_admin

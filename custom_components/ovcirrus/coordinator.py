@@ -1628,7 +1628,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             for m in obj.get("policies") or obj.get("policiesData") or []:
                 shared.add(m if isinstance(m, str) else (m or {}).get("name"))
         made_names = set(rec.get("policies") or []) | {n for n in members if n.startswith(name[: designer.POLICY_NAME_MAX - 4] + "-")}
-        pv = designer.build_rebuild(design, live, members, sorted(made_names), await self._designer_ctx(), rec["list"], shared)
+        pv = designer.build_rebuild(design, live, members, sorted(made_names), await self._designer_ctx(), rec["list"], shared, set(by_name))
         if not apply or not pv["ok"]:
             return pv
         clash = [n for n in pv["new_policies"] if n in by_name]
