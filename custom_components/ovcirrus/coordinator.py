@@ -1371,7 +1371,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             bodies.append({"policy": {**pol, "condition": {**pol["condition"], "l4Services": {
                 **l4, "serviceGroup": {**full_sg, "data": full_sg, "type": "USE_EXISTING"}}}}})
         if q["method"] == "PUT" and "policyList" in body and state.get("list_id") is not None:
-            bodies.append({"policyList": {**body["policyList"], "id": state["list_id"]}})
+            bodies.append({**body, "policyList": {**body["policyList"], "id": state["list_id"]}})
         if isinstance(l3.get("dstIpGroup"), dict):
             pol = body["policy"]
             bodies.append({"policy": {**pol, "condition": {**pol["condition"], "l3Ips": {**l3, "dstIpGroup": l3["dstIpGroup"].get("name")}}}})

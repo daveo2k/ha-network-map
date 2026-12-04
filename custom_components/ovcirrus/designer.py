@@ -900,7 +900,7 @@ def build_rebuild(design: dict, live: list[dict], list_members: list[str], made:
     base = f"/ov/v1/organizations/{org}/network-configuration"
     keep.append({"method": "PUT", "path": f"{base}/unified-policy-lists",
                  "purpose": f"Point {list_name_} at the {len(out['new_policies'])} new rules (replacing {len(list_members)})",
-                 "body": {"policyList": {"name": list_name_, "policies": out["new_policies"]}}})
+                 "body": {"policyList": {"name": list_name_, "policies": out["new_policies"]}, "assignments": _preview_assignments(pv)}})
     shared = shared or set()
     made_set = set(made)
     by = {p.get("name"): p for p in live}
@@ -1040,7 +1040,7 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
     out["requests"] = [*groups, *ports, *pols, {
         "method": "PUT", "path": f"/ov/v1/organizations/{org}/network-configuration/unified-policy-lists",
         "purpose": f"Add the {len(new_names)} new rule{'s' if len(new_names) > 1 else ''} to the policy list {list_name_}",
-        "body": {"policyList": {"name": list_name_, "policies": members}}}]
+        "body": {"policyList": {"name": list_name_, "policies": members}, "assignments": _preview_assignments(pv)}}]
     out.update(ok=True, policy_count=len(pols), new_policies=new_names, list=list_name_,
                # The preview numbered its rules (total - index) * 10; map those onto the real numbers used here.
                rule_precedence={str(int(k) + offset): [free[len(pols) - a // 10], free[len(pols) - b // 10]]
@@ -1347,3 +1347,22 @@ def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None
         **{k: [x["name"] for x in (out[k] or []) if not x["used_by"]] for k in ("ip_groups", "service_groups", "policy_services", "custom_service_ports")},
     }
     return out
+
+
+def list_assignments(pa: dict | None) -> list[dict]:
+    """A policy list POST's `assignment` ({deviceGroups, devices, mode}) as the `assignments` a list PUT takes.
+    Without these a PUT changes the list's members but Cirrus deploys the new rules to no switch."""
+    out: list[dict] = []
+    for g in (pa or {}).get("deviceGroups") or []:
+        out.append({"mode": "DEVICE_GROUP", "groupId": g.get("deviceGroupId"), "siteId": g.get("siteId"), "assignmentType": "ASSIGN"})
+    for d in (pa or {}).get("devices") or []:
+        out.append({"mode": "DEVICE_MAC", "deviceMac": d.get("deviceMac"), "serialNumber": d.get("deviceSN"),
+                    "siteId": d.get("siteId"), "assignmentType": "ASSIGN"})
+    return out
+
+
+def _preview_assignments(pv: dict) -> list[dict]:
+    for q in pv.get("requests") or []:
+        if q.get("path", "").endswith("/unified-policy-lists") and (q.get("body") or {}).get("assignment"):
+            return list_assignments(q["body"]["assignment"])
+    return []
