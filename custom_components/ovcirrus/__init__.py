@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import asyncio
 import logging
 import time
 from pathlib import Path
@@ -143,6 +144,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_remove)
     websocket_api.async_register_command(hass, ws_unp_design_rebuild)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
+    websocket_api.async_register_command(hass, ws_policy_audit)
     websocket_api.async_register_command(hass, ws_ssid_inventory)
     websocket_api.async_register_command(hass, ws_service_probe)
     _register_services(hass)
@@ -1112,6 +1114,36 @@ async def ws_service_probe(hass: HomeAssistant, connection: websocket_api.Active
         except Exception as err:  # noqa: BLE001 - report it in place
             out[key] = [{"error": str(err)}]
     connection.send_result(msg["id"], out)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "ovcirrus/policy_audit", vol.Required("entry_id"): str})
+@websocket_api.async_response
+async def ws_policy_audit(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Every Cirrus switch rule, rule list and policy building block, and which ones nothing uses (a read)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    from . import designer  # noqa: PLC0415
+
+    c, org = coordinator.client, coordinator.org_id
+
+    async def opt(call):
+        try:
+            return await call(org)
+        except Exception as err:  # noqa: BLE001 - one missing piece shouldn't sink the audit
+            _LOGGER.debug("Policy audit: %s failed: %s", getattr(call, "__name__", call), err)
+            return None
+
+    try:
+        pols, lists, arps = await asyncio.gather(c.get_unified_policies(org), c.get_policy_lists(org), c.get_access_role_profiles(org))
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "cirrus_error", str(err))
+        return
+    ipg, sgs, pss, ports = await asyncio.gather(opt(c.get_ip_groups), opt(c.get_service_groups),
+                                                opt(c.get_policy_services), opt(c.get_service_ports))
+    connection.send_result(msg["id"], designer.policy_audit(pols, lists, arps, ipg, sgs, pss, ports))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ovcirrus/ssid_inventory", vol.Required("entry_id"): str})

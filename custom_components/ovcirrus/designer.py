@@ -1241,3 +1241,109 @@ def _policy_assignment(targets: list[dict]) -> dict:
                for t in targets if t.get("device_mac")]
     mode = "DEVICE_GROUP_AND_DEVICE" if groups and devices else "DEVICE_GROUP" if groups else "DEVICE_MAC"
     return {"deviceGroups": groups, "devices": devices, "mode": mode}
+
+
+def _obj(row: Any, key: str) -> dict:
+    """A Cirrus row's body, flat or wrapped in {key: {...}}."""
+    if not isinstance(row, dict):
+        return {}
+    inner = row.get(key)
+    return inner if isinstance(inner, dict) else row
+
+
+def _member_names(obj: dict, *keys: str) -> list[str]:
+    for k in keys:
+        if obj.get(k):
+            return [m if isinstance(m, str) else ((m or {}).get("service") or m or {}).get("name") for m in obj[k]]
+    return []
+
+
+def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None = None,
+                 service_groups: list | None = None, policy_services: list | None = None,
+                 service_ports: list | None = None) -> dict:
+    """Which Cirrus policy objects are in use and which aren't (a read; nothing is sent).
+
+    A switch rule is used when a rule list holds it; a list when an Access Role Profile (UNP) points at it;
+    an IP group, service group, policy service or custom service port when something above it names it.
+    """
+    lists_by_rule: dict[str, list[str]] = {}
+    list_rows = []
+    for r in lists or []:
+        o = _obj(r, "policyList")
+        members = _member_names(o, "policies", "policiesData")
+        for m in members:
+            lists_by_rule.setdefault(m, []).append(o.get("name"))
+        list_rows.append({"name": o.get("name"), "id": o.get("id"), "rules": len(members), "default": o.get("defaultList") in ("YES", True)})
+    arps_by_list: dict[str, list[str]] = {}
+    for a in arps or []:
+        pl = a.get("policyList")
+        n = pl.get("name") if isinstance(pl, dict) else pl
+        if n:
+            arps_by_list.setdefault(n, []).append(a.get("arpName") or a.get("name"))
+    ipg_use: dict[str, list[str]] = {}
+    sg_use: dict[str, list[str]] = {}
+    ps_use: dict[str, list[str]] = {}
+    port_use: dict[str, list[str]] = {}
+    rule_rows = []
+    for r in policies or []:
+        o = _obj(r, "policy")
+        name = o.get("name")
+        c = o.get("condition") or {}
+        l3, l4 = c.get("l3Ips") or {}, c.get("l4Services") or {}
+        for k in ("dstIpGroup", "srcIpGroup", "mCastIpGroup"):
+            if isinstance(l3.get(k), dict) and l3[k].get("name"):
+                ipg_use.setdefault(l3[k]["name"], []).append(name)
+        sg = l4.get("serviceGroup")
+        if isinstance(sg, dict) and sg.get("name"):
+            sg_use.setdefault(sg["name"], []).append(name)
+        ps = l4.get("service")
+        if isinstance(ps, dict) and ps.get("name"):
+            ps_use.setdefault(ps["name"], []).append(name)
+        for k in ("dstPortName", "srcPortName"):
+            if l4.get(k):
+                port_use.setdefault(l4[k], []).append(name)
+        in_lists = lists_by_rule.get(name, [])
+        rule_rows.append({"name": name, "id": o.get("id"), "lists": in_lists,
+                          "switches": len(r.get("assignments") or o.get("assignments") or []),
+                          "used": bool(in_lists) or o.get("advancedOptions", {}).get("defaultList") == "YES"})
+    for g in service_groups or []:
+        go = _obj(g, "serviceGroup")
+        for m in _member_names(go, "services") or _member_names(go.get("data") or {}, "services"):
+            ps_use.setdefault(m, []).append(f"group {go.get('name')}")
+    for p in policy_services or []:
+        po = _obj(p, "policyService")
+        for k in ("dstServicePort", "srcServicePort"):
+            sp = po.get(k)
+            if isinstance(sp, dict) and sp.get("name"):
+                port_use.setdefault(sp["name"], []).append(f"service {po.get('name')}")
+
+    def rows(items, key, use):
+        out = []
+        for it in items or []:
+            o = _obj(it, key)
+            n = o.get("name")
+            out.append({"name": n, "id": o.get("id"), "used_by": use.get(n, [])})
+        return out
+
+    custom_ports = [p for p in service_ports or [] if not (p.get("isDefault") or p.get("default") or p.get("predefined"))]
+    for lr in list_rows:
+        lr["profiles"] = arps_by_list.get(lr["name"], [])
+    live_lists = {lr["name"] for lr in list_rows if lr["profiles"] or lr["default"]}
+    for rr in rule_rows:
+        rr["live"] = any(n in live_lists for n in rr["lists"])
+    out = {
+        "rules": rule_rows,
+        "lists": list_rows,
+        "ip_groups": rows(ip_groups, "ipGroup", ipg_use) if ip_groups is not None else None,
+        "service_groups": rows(service_groups, "serviceGroup", sg_use) if service_groups is not None else None,
+        "policy_services": rows(policy_services, "policyService", ps_use) if policy_services is not None else None,
+        "custom_service_ports": [{"name": p.get("name"), "id": p.get("id"), "protocol": p.get("protocol"),
+                                  "port": p.get("startPort"), "used_by": port_use.get(p.get("name"), [])} for p in custom_ports],
+    }
+    out["unused"] = {
+        "rules": [r["name"] for r in rule_rows if not r["used"]],
+        "rules_only_in_unused_lists": [r["name"] for r in rule_rows if r["used"] and not r["live"] and r["lists"]],
+        "lists": [lr["name"] for lr in list_rows if not lr["profiles"] and not lr["default"]],
+        **{k: [x["name"] for x in (out[k] or []) if not x["used_by"]] for k in ("ip_groups", "service_groups", "policy_services", "custom_service_ports")},
+    }
+    return out
