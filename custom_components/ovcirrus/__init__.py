@@ -138,6 +138,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_service_search)
     websocket_api.async_register_command(hass, ws_unp_design_apply)
     websocket_api.async_register_command(hass, ws_unp_design_delete)
+    websocket_api.async_register_command(hass, ws_unp_design_load)
+    websocket_api.async_register_command(hass, ws_unp_design_append)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
     websocket_api.async_register_command(hass, ws_ssid_inventory)
     _register_services(hass)
@@ -958,6 +960,39 @@ async def ws_unp_design_apply(hass: HomeAssistant, connection: websocket_api.Act
         connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
         return
     connection.send_result(msg["id"], await coordinator.async_designer_apply(msg["design"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "ovcirrus/unp_design_load", vol.Required("entry_id"): str, vol.Required("name"): str})
+@websocket_api.async_response
+async def ws_unp_design_load(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """A UNP the designer made, with its stored design, for adding rules to it (a read)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    connection.send_result(msg["id"], await coordinator.async_designer_load(msg["name"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/unp_design_append", vol.Required("entry_id"): str, vol.Required("name"): str,
+     vol.Required("rules"): [dict], vol.Optional("confirm"): str}
+)
+@websocket_api.async_response
+async def ws_unp_design_append(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Preview adding rules to a UNP the designer made; with `confirm` repeating its name, add them (a write)."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    if "confirm" in msg and msg["confirm"] != msg["name"]:
+        connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
+        return
+    try:
+        connection.send_result(msg["id"], await coordinator.async_designer_append(msg["name"], msg["rules"], apply="confirm" in msg))
+    except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
+        connection.send_error(msg["id"], "cirrus_error", str(err))
 
 
 @websocket_api.require_admin

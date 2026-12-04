@@ -1371,6 +1371,92 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         await self.async_request_refresh()
         return {"ok": True, "steps": steps, "errors": [], "name": made["arp"]}
 
+    async def async_designer_load(self, name: str) -> dict:
+        """A UNP this designer made: its stored design and the summary of its rules (a read)."""
+        rec = self.store.designed_unps.get(name)
+        if not rec or rec.get("partial") or not rec.get("design"):
+            return {"ok": False, "errors": [f"{name} wasn't fully created by this designer, so it can't be edited here."]}
+        pv = designer.build_preview({**rec["design"], "name": name}, {**await self._designer_ctx(), "unps": []})
+        return {"ok": True, "name": name, "list": rec.get("list"), "design": rec["design"], "summary": pv["summary"],
+                "policies": rec.get("policies") or []}
+
+    async def _designer_live_list(self, list_name: str) -> tuple[list[dict], list[str], dict | None, dict]:
+        """The policy list as Cirrus has it now: (its policies, member names, the list row, all policies by name)."""
+        pols, lists = await asyncio.gather(self.client.get_unified_policies(self.org_id), self.client.get_policy_lists(self.org_id))
+        by_name = {designer.row_name_id(r)[0]: (r.get("policy") if isinstance(r.get("policy"), dict) else r) for r in pols}
+        row = next((r for r in lists if designer.row_name_id(r)[0] == list_name), None)
+        obj = (row.get("policyList") if isinstance((row or {}).get("policyList"), dict) else row) or {}
+        raw = obj.get("policies") or obj.get("policiesData") or []
+        members = [m if isinstance(m, str) else (m or {}).get("name") for m in raw]
+        members = [m for m in members if m]
+        return [by_name[m] for m in members if m in by_name], members, row, by_name
+
+    async def async_designer_append(self, name: str, rules: list[dict], apply: bool = False) -> dict:
+        """Add rules to a UNP this designer made: new policies, then the policy list updated to include them.
+        Existing rules are left alone. Built here from the stored design (never from the browser). Without apply
+        it only previews. If Cirrus refuses a step, the new policies already created are deleted again."""
+        rec = self.store.designed_unps.get(name)
+        if not rec or rec.get("partial") or not rec.get("design") or not rec.get("list"):
+            return {"ok": False, "errors": [f"{name} wasn't fully created by this designer (with a policy list), so rules can't be added here."],
+                    "steps": [], "requests": []}
+        design = {**rec["design"], "name": name}
+        live, members, row, by_name = await self._designer_live_list(rec["list"])
+        if row is None:
+            return {"ok": False, "errors": [f"The policy list {rec['list']} isn't in Cirrus any more."], "steps": [], "requests": []}
+        pv = designer.build_append(design, rules, live, await self._designer_ctx(), rec["list"], members)
+        if not apply or not pv["ok"]:
+            return pv
+        clash = [n for n in pv["new_policies"] if n in by_name]
+        if clash:
+            return {**pv, "ok": False, "steps": [], "errors": [f"Cirrus already has a policy called {', '.join(clash)}."]}
+        steps: list[dict] = []
+        made: list[str] = []
+        ports: list[str] = []
+        for q in pv["requests"]:
+            body = q["body"]
+            alts = []
+            if q["method"] == "PUT":
+                # The spec documents {policyList: {name, policies}}; the list's id is offered as a second try.
+                lid = designer.row_name_id(row)[1]
+                if lid is not None:
+                    alts.append({"policyList": {**body["policyList"], "id": lid}})
+            err = None
+            for b in (body, *alts):
+                try:
+                    await self.client.send(q["method"], q["path"], b)
+                    err = None
+                    break
+                except Exception as e:  # noqa: BLE001 - report it, undo below
+                    err = e
+                    if "HTTP 400" not in str(e):
+                        break
+            if err is not None:
+                _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
+                steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
+                undo = await self._designer_remove({"arp": None, "list": None, "policies": made, "ports": ports})
+                return {**pv, "ok": False, "steps": steps, "undo": undo,
+                        "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}"]}
+            steps.append({"purpose": q["purpose"], "ok": True})
+            if "policy" in body:
+                made.append(body["policy"]["name"])
+            elif "policyList" not in body:
+                ports.append(body.get("name"))
+        # Record what was added, with the rules in design order (above a final block-everything rule, if any).
+        old = list(design.get("rules") or [])
+        at = len(old) - 1 if old and designer._is_block_all(old[-1]) else len(old)
+        rec["design"] = {**rec["design"], "rules": [*old[:at], *rules, *old[at:]]}
+        rec["policies"] = [*(rec.get("policies") or []), *made]
+        rec["ports"] = [*(rec.get("ports") or []), *ports]
+        await self.store.async_save()
+        # Read the new rules back, so a field Cirrus ignored (srcPortRange on the first inbound rule) shows up now.
+        _, members_after, _, by_after = await self._designer_live_list(rec["list"])
+        read_back = [{"name": n, "in_list": n in members_after, "precedence": (by_after.get(n) or {}).get("precedence"),
+                      "l4": ((by_after.get(n) or {}).get("condition") or {}).get("l4Services"),
+                      "l3": ((by_after.get(n) or {}).get("condition") or {}).get("l3Ips")} for n in made]
+        self._topology_at = 0.0
+        await self.async_request_refresh()
+        return {**pv, "ok": True, "steps": steps, "errors": [], "name": name, "read_back": read_back}
+
     async def async_designer_delete(self, name: str, design: dict | None = None) -> dict:
         """Delete a UNP the designer created, with its policy list and policies (only ones made here).
         With a design and no record (left over from a failed create before records were kept), only the policy

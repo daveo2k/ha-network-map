@@ -2911,6 +2911,10 @@ class OvCirrusNetworkMap extends HTMLElement {
                  <input data-desrule="${i}" data-desk="ports" class="mono" placeholder="e.g. 3306 or 8000-8100" value="${esc(r.custom?.ports || "")}">
                  <input data-desrule="${i}" data-desk="cname" placeholder="Name (optional)" value="${esc(r.custom?.name || "")}"></div>`
               : ""
+          }${
+            r.service && r.service !== "any" && (o.services.find((s) => s.id === r.service)?.proto || r.custom?.proto || "TCP") !== "ICMP"
+              ? `<div class="desinline"><label class="check" title="Lets the destination open connections to this port on the device (SSH, VNC…). The switch only sees the device's traffic, so this matches its replies by source port."><input type="checkbox" data-desrule="${i}" data-desk="inbound" ${r.inbound ? "checked" : ""}> Inbound: destination connects in</label></div>`
+              : ""
           }<div class="desinline"><input data-desrule="${i}" data-desk="rname" maxlength="14" placeholder="Rule name (auto: to-service)" title="Names the switch rules in Cirrus, after the UNP name and number (22 characters in all)" value="${esc(r.name || "")}"></div></td>
           <td>${destSelect(r, i)}${r.dest?.kind === "cidr" ? `<div class="desinline"><input data-desrule="${i}" data-desk="cidr" class="mono" placeholder="192.168.1.10 or 10.0.0.0/8" value="${esc(r.dest.cidr || "")}"><input data-desrule="${i}" data-desk="dlabel" maxlength="12" placeholder="Label, e.g. NVR" value="${esc(r.dest.label || "")}"></div>` : ""}</td>
           <td class="desbtns"><button type="button" class="act ghost" data-desmove="${i}:-1" ${i ? "" : "disabled"} title="Move up">↑</button><button type="button" class="act ghost" data-desmove="${i}:1" ${i < f.rules.length - 1 ? "" : "disabled"} title="Move down">↓</button><button type="button" class="act ghost" data-desdel="${i}" title="Remove">✕</button></td></tr>`
@@ -2919,7 +2923,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     const last = f.rules[f.rules.length - 1];
     const endsBlocked = last && last.action !== "allow" && (last.service || "any") === "any" && (last.dest?.kind || "any") === "any";
     const allowsAll = f.rules.some((r) => r.action === "allow" && (r.service || "any") === "any" && ["any", "internet"].includes(r.dest?.kind || "any"));
-    const denyRow = f.default_deny !== false && f.rules.length && !endsBlocked && !allowsAll
+    const denyRow = !d.append && f.default_deny !== false && f.rules.length && !endsBlocked && !allowsAll
       ? `<tr class="desimplicit"><td class="num">${f.rules.length + 1}</td><td class="num desprec">${precText("deny")}</td><td>Block</td><td>Anything</td><td>Anywhere</td><td class="muted">added</td></tr>`
       : "";
     const hits = d.find.hits;
@@ -2941,17 +2945,18 @@ class OvCirrusNetworkMap extends HTMLElement {
           ${pv.warnings.length ? `<div class="regmsgs warn"><ul>${pv.warnings.map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
           ${pv.summary.length ? `<div class="sublabel">Rules, in order (first match wins)</div><div class="dessum">${pv.summary.map((x) => `<div>${esc(x)}</div>`).join("")}</div>` : ""}
           ${pv.requests.length ? `<div class="sublabel">What Cirrus would receive: ${pv.requests.length} request${pv.requests.length > 1 ? "s" : ""} (${pv.policy_count} switch rule${pv.policy_count === 1 ? "" : "s"})</div><ol class="regsteps">${pv.requests
-            .map((q) => `<li><div class="rshead"><ha-icon icon="mdi:cloud-outline"></ha-icon><b>Cirrus</b><span class="pill">Create</span>${esc(q.purpose)}</div>
+            .map((q) => `<li><div class="rshead"><ha-icon icon="mdi:cloud-outline"></ha-icon><b>Cirrus</b><span class="pill">${q.method === "PUT" ? "Update" : "Create"}</span>${esc(q.purpose)}</div>
                 <details><summary>Request</summary><pre>${esc(q.method)} ${esc(q.path)}\n${esc(JSON.stringify(q.body, null, 2))}</pre></details></li>`)
             .join("")}</ol>` : ""}
           ${pv.notes.length ? `<ul class="regnotes">${pv.notes.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
-          ${pv.ok && pv.requests.length && !d.applyRes ? `<div class="row"><button type="button" class="act" data-desapply ${d.applying ? "disabled" : ""} title="Send these ${pv.requests.length} requests to Cirrus. You confirm first; if Cirrus refuses one, what was already created is deleted again.">${d.applying ? "Creating in Cirrus…" : `Create in Cirrus (${pv.requests.length} request${pv.requests.length > 1 ? "s" : ""})`}</button></div>` : ""}
+          ${pv.ok && pv.requests.length && !d.applyRes ? `<div class="row"><button type="button" class="act" data-desapply ${d.applying ? "disabled" : ""} title="Send these ${pv.requests.length} requests to Cirrus. You confirm first; if Cirrus refuses one, what was already created is deleted again.">${d.applying ? (d.append ? "Adding in Cirrus…" : "Creating in Cirrus…") : `${d.append ? "Add to Cirrus" : "Create in Cirrus"} (${pv.requests.length} request${pv.requests.length > 1 ? "s" : ""})`}</button></div>` : ""}
         </div>`
       : "";
     const ar = d.applyRes;
     const stepList = (steps) => `<ol class="regsteps">${steps.map((x) => `<li><div class="rshead"><ha-icon icon="${x.ok ? "mdi:check-circle-outline" : "mdi:alert-circle-outline"}"></ha-icon>${esc(x.purpose)}${x.error ? ` <span style="color:var(--error-color,#db4437)">${esc(x.error)}</span>` : ""}</div></li>`).join("")}</ol>`;
     const applied = ar
-      ? `<div class="regresult"><div class="regmsgs ${ar.ok ? "" : "bad"}"><b>${ar.ok ? `Created ${esc(ar.name)} in Cirrus.` : ar.deleted ? "Delete" : "Not created."}</b>
+      ? `<div class="regresult"><div class="regmsgs ${ar.ok ? "" : "bad"}"><b>${ar.ok ? (ar.appended ? `Added ${ar.policy_count} switch rule${ar.policy_count === 1 ? "" : "s"} to ${esc(ar.name)}.` : `Created ${esc(ar.name)} in Cirrus.`) : ar.deleted ? "Delete" : ar.appended ? "Not added." : "Not created."}</b>
+          ${ar.read_back?.length ? `<div class="sublabel">Read back from Cirrus</div><div class="dessum mono">${ar.read_back.map((r) => `<div>${esc(r.name)} · precedence ${esc(String(r.precedence ?? "?"))} · ${r.in_list ? "in the list" : "NOT in the list"} · ${esc(JSON.stringify(r.l4 || {}))}</div>`).join("")}</div>` : ""}
           ${ar.errors?.length ? `<ul>${ar.errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
           ${ar.ok && !ar.deleted ? `<div class="muted">It reaches the switches at their next rediscovery (up to an hour). Check it in Cirrus under Configure › Auth &amp; Automation › Access Profiles.</div>` : ""}</div>
           ${ar.steps?.length ? stepList(ar.steps) : ""}
@@ -2961,6 +2966,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     const madeList = made.length
       ? `<div class="destargets"><div class="sublabel">UNPs created with this designer</div>${made
           .map((m) => `<div class="row"><b>${esc(m.name)}</b> <span class="muted">${esc((m.created || "").replace("T", " ").slice(0, 16))} · ${m.rules} switch rule${m.rules === 1 ? "" : "s"}</span>
+            <button type="button" class="act ghost" data-desappend="${esc(m.name)}" ${d.applying || d.append ? "disabled" : ""} title="Add rules to this UNP's policy list, keeping its existing rules">Add rules</button>
             <button type="button" class="act ghost" data-desdelete="${esc(m.name)}" ${d.applying ? "disabled" : ""} title="Delete this UNP, its policy list and its switch rules from Cirrus">Delete from Cirrus</button></div>`)
           .join("")}</div>`
       : "";
@@ -2969,23 +2975,69 @@ class OvCirrusNetworkMap extends HTMLElement {
         <button class="act ghost" data-desclose>Close</button></div>
       ${d.err ? `<div class="formerr">${esc(d.err)}</div>` : ""}
       <form class="regform" data-desform>
+        ${d.append ? `<div class="destargets"><div class="sublabel">Adding rules to <b>${esc(d.append.name)}</b> <span class="muted">(policy list ${esc(d.append.list || "")}; its rules stay as they are)</span>
+          <button type="button" class="act ghost" data-desappendcancel>Back to a new UNP</button></div>
+          <div class="dessum">${(d.append.summary || []).map((x) => `<div class="muted">${esc(x)}</div>`).join("")}</div>
+          <div class="muted">New rules go after these and above the final “block everything else” rule.</div></div>` : `
         <label>Name<input data-des="name" value="${esc(f.name)}" placeholder="e.g. Guest-Internet" required></label>
         <label>VLAN<select data-des="vlan">${opt("", "None: AP groups use the SSID's VLAN", f.vlan === "")}${vlanNets
           .map((n) => opt(String(n.vlan), `${n.vlan} · ${n.name} · ${n.cidr}`, String(f.vlan) === String(n.vlan)))
           .join("")}${f.vlan && !vlanNets.some((n) => String(n.vlan) === String(f.vlan)) ? opt(f.vlan, `${f.vlan} (not on the gateway)`, true) : ""}${opt("other", "Another VLAN number…", false)}</select></label>
         <label>Start from<select data-destemplate>${opt("", "Pick a template…", !f.template)}${o.templates.map((t) => opt(t.id, t.name, f.template === t.id, ` title="${esc(t.description)}"`)).join("")}</select></label>
-        <div class="destargets"><div class="sublabel">Apply to</div>${targets || `<span class="muted">${d.busy ? "Loading…" : "No switches or AP groups known."}</span>`}</div>
+        <div class="destargets"><div class="sublabel">Apply to</div>${targets || `<span class="muted">${d.busy ? "Loading…" : "No switches or AP groups known."}</span>`}</div>`}
         <div class="desrules"><div class="sublabel">Access rules <span class="muted">checked top to bottom; the first that matches decides</span></div>
           ${f.rules.length ? `<table class="iptable destable"><colgroup><col style="width:28px"><col style="width:84px"><col style="width:92px"><col><col style="width:34%"><col style="width:96px"></colgroup><thead><tr><th class="num">#</th><th class="num" title="The number each switch rule gets in Cirrus. Higher wins: when several rules match, the switch applies the one with the highest number. Move rules with ↑ ↓ to change it.">Precedence</th><th>Action</th><th>Service</th><th>To</th><th></th></tr></thead><tbody>${ruleRows}${denyRow}</tbody></table>` : `<div class="muted">No rules: the UNP only sets the VLAN (as your UNPs do today).</div>`}
-          <label class="check desdeny" title="Switches allow anything no rule matches. With this on, a last rule blocks everything your rules don't allow, like a firewall's implicit deny."><input type="checkbox" data-desdeny ${f.default_deny !== false ? "checked" : ""}> Block everything else (like a firewall's implicit deny)</label>
+          ${d.append ? "" : `<label class="check desdeny" title="Switches allow anything no rule matches. With this on, a last rule blocks everything your rules don't allow, like a firewall's implicit deny."><input type="checkbox" data-desdeny ${f.default_deny !== false ? "checked" : ""}> Block everything else (like a firewall's implicit deny)</label>`}
           <div class="row"><button type="button" class="act ghost" data-desadd>Add rule</button>${findHtml}</div></div>
         <div class="row"><button class="act" type="submit" ${d.busy ? "disabled" : ""}>${d.busy ? "Checking…" : "Preview"}</button></div>
       </form>${result}${applied}${madeList}</section>`;
   }
 
+  async _desAppendStart(name) {
+    const d = this._des, site = this._sites?.[this._siteIdx];
+    if (!site || !d) return;
+    try {
+      const res = await this._hass.callWS({ type: "ovcirrus/unp_design_load", entry_id: site.entry_id, name });
+      if (!res.ok) {
+        d.err = res.errors?.join(" ") || `Can't add rules to ${name}.`;
+        return this._render();
+      }
+      d.saved = d.saved || JSON.parse(JSON.stringify(d.form));
+      d.append = { name, list: res.list, summary: res.summary };
+      d.form = { ...d.form, name, rules: [], template: "" };
+      d.preview = d.applyRes = d.numbers = null;
+      d.err = null;
+    } catch (err) {
+      d.err = `Couldn't load ${name}: ${err?.message || err}`;
+    }
+    this._render();
+  }
+
+  _desAppendStop() {
+    const d = this._des;
+    if (!d) return;
+    if (d.saved) d.form = d.saved;
+    d.saved = d.append = d.preview = d.applyRes = d.numbers = null;
+    this._render();
+  }
+
   async _desApply() {
     const d = this._des, site = this._sites?.[this._siteIdx], pv = d?.preview;
     if (!site || !pv?.ok) return;
+    if (d.append) {
+      const name = d.append.name;
+      if (!window.confirm(`Add ${pv.policy_count} switch rule(s) to "${name}" in Cirrus?\n\n${pv.requests.length} requests: the new rules, then ${pv.list} updated to include them. Existing rules are not changed.\nThe switches pick it up at their next rediscovery (up to an hour).`)) return;
+      d.applying = true;
+      this._render();
+      try {
+        d.applyRes = { ...(await this._hass.callWS({ type: "ovcirrus/unp_design_append", entry_id: site.entry_id, name, rules: d.form.rules, confirm: name })), appended: true };
+      } catch (err) {
+        d.applyRes = { ok: false, appended: true, errors: [`${err?.message || err}`], steps: [] };
+      }
+      await this._desReload(site);
+      d.applying = false;
+      return this._render();
+    }
     const name = d.form.name;
     const ok = window.confirm(`Create the UNP "${name}" in Cirrus?\n\n${pv.requests.length} requests: ${pv.policy_count} switch rule(s), ${pv.policy_count ? "1 policy list, " : ""}the UNP and its assignments.\nThe switches pick it up at their next rediscovery (up to an hour).`);
     if (!ok) return;
@@ -3043,7 +3095,9 @@ class OvCirrusNetworkMap extends HTMLElement {
     this._desNumT = setTimeout(async () => {
       const design = JSON.stringify(this._desDesign());
       try {
-        const res = await this._hass.callWS({ type: "ovcirrus/unp_design_preview", entry_id: site.entry_id, design: JSON.parse(design) });
+        const res = await this._hass.callWS(d.append
+          ? { type: "ovcirrus/unp_design_append", entry_id: site.entry_id, name: d.append.name, rules: JSON.parse(design).rules }
+          : { type: "ovcirrus/unp_design_preview", entry_id: site.entry_id, design: JSON.parse(design) });
         if (this._des === d && JSON.stringify(this._desDesign()) === design) {
           d.numbers = res.rule_precedence || {};
           this._render();
@@ -3061,7 +3115,10 @@ class OvCirrusNetworkMap extends HTMLElement {
     this._des.err = null;
     this._render();
     try {
-      this._des.preview = await this._hass.callWS({ type: "ovcirrus/unp_design_preview", entry_id: site.entry_id, design: this._desDesign() });
+      const ap = this._des.append;
+      this._des.preview = await this._hass.callWS(ap
+        ? { type: "ovcirrus/unp_design_append", entry_id: site.entry_id, name: ap.name, rules: this._des.form.rules }
+        : { type: "ovcirrus/unp_design_preview", entry_id: site.entry_id, design: this._desDesign() });
       this._des.numbers = this._des.preview.rule_precedence || {};
     } catch (err) {
       this._des.err = `Preview failed: ${err?.message || err}`;
@@ -3105,6 +3162,8 @@ class OvCirrusNetworkMap extends HTMLElement {
     });
     root.querySelector("[data-desapply]")?.addEventListener("click", () => this._desApply());
     root.querySelectorAll("[data-desdelete]").forEach((b) => b.addEventListener("click", () => this._desDelete(b.dataset.desdelete)));
+    root.querySelectorAll("[data-desappend]").forEach((b) => b.addEventListener("click", () => this._desAppendStart(b.dataset.desappend)));
+    root.querySelector("[data-desappendcancel]")?.addEventListener("click", () => this._desAppendStop());
     root.querySelector("[data-des='name']")?.addEventListener("change", (ev) => {
       d.form.name = ev.target.value.trim();
       dirty();
@@ -3148,6 +3207,7 @@ class OvCirrusNetworkMap extends HTMLElement {
         else if (k === "cidr") r.dest = { kind: "cidr", cidr: v.trim(), label: r.dest?.label };
         else if (k === "dlabel") r.dest = { ...r.dest, label: v.trim() || undefined };
         else if (k === "rname") r.name = v.trim() || undefined;
+        else if (k === "inbound") r.inbound = el.checked || undefined;
         d.form.template = "";
         dirty();
       })

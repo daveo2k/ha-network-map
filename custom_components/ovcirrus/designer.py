@@ -335,7 +335,7 @@ def _mask(net: ipaddress.IPv4Network) -> tuple[str, str]:
 
 
 def build_preview(design: dict, ctx: dict) -> dict:
-    """design: {name, vlan, targets:[target ids], rules:[{action, service, custom, dest:{kind, network_id, cidr}}],
+    """design: {name, vlan, targets:[target ids], rules:[{action, service, custom, dest:{kind, network_id, cidr}, inbound}],
                default_deny (default true: block everything the rules don't allow, like a firewall)}
     ctx: {org_id, networks, targets:[{id, kind, name, group_id|device_mac, device_sn, site_id, devices?}], unps:[names],
           vlans:[ints], ha_ip, iana}
@@ -413,6 +413,15 @@ def build_preview(design: dict, ctx: dict) -> dict:
                 errors.append(f"Rule {i}: ports must look like 22, 67-68 or 80,443.")
                 continue
         action = "Accept" if rule.get("action") == "allow" else "Drop"
+        # Inbound: match the device's replies by their source port, so the destination can open connections to
+        # this port on the device (a UNP list only sees traffic from the device, so replies hit its block rules).
+        inbound = bool(rule.get("inbound"))
+        if inbound and (svc["id"] == "any" or svc["proto"] in ("", "ICMP")):
+            if svc["proto"] != "ICMP":
+                errors.append(f"Rule {i}: 'inbound' needs a service with ports (SSH, VNC…), not 'anything'.")
+                continue
+            notes.append(f"Rule {i}: ICMP has no ports, so 'inbound' changes nothing; allowing ICMP to the destination already answers its pings.")
+            inbound = False
         dest = rule.get("dest") or {"kind": "any"}
         kind = dest.get("kind") or "any"
         dests: list[tuple[str, ipaddress.IPv4Network | None]] = []  # (label, network or None = anywhere)
@@ -451,16 +460,24 @@ def build_preview(design: dict, ctx: dict) -> dict:
             label = str(net)
         if dest.get("label"):
             label = f"{dest['label']} ({label})"
-        summary.append(f"{i}. {'Allow' if action == 'Accept' else 'Block'} {_svc_label(svc)} to {label}")
+        if inbound:
+            summary.append(f"{i}. {'Allow' if action == 'Accept' else 'Block'} {label} connecting in to {_svc_label(svc)} "
+                           "on the device (matches the device's replies by source port)")
+        else:
+            summary.append(f"{i}. {'Allow' if action == 'Accept' else 'Block'} {_svc_label(svc)} to {label}")
         # Policy names read destination then service ('NVR-any', 'gw-dns-udp'); a rule's own name replaces both.
         svc_tok = _slug(svc["name"] if svc["id"] == "custom" and svc["name"] else svc["id"].replace("iana:", "p"))
         own = _slug(str(rule.get("name") or "").strip()) if str(rule.get("name") or "").strip() else ""
         split = svc["proto"] == "TCP/UDP"
 
-        def tail(proto, dtok=None, own=own, svc_tok=svc_tok, kind=kind, dest=dest, split=split):
+        def tail(proto, dtok=None, own=own, svc_tok=svc_tok, kind=kind, dest=dest, split=split, inbound=inbound):
             dw = dtok or _dest_token(kind, dest, nets)
             words = (own,) if own else (dw,) if dw.lower() == svc_tok.lower() else (dw, svc_tok)  # 'NTP', not 'NTP-ntp'
-            return "-".join(x for x in (*words, (proto or "").lower() if split else "") if x)
+            # Inbound reads 'in-<service>-<from>' so the cut to 22 characters keeps the service: 'Pi-Test-05-in-ssh-House'.
+            lead = "in" if inbound and not own else ""
+            if lead and len(words) == 2:
+                words = (words[1], words[0])
+            return "-".join(x for x in (lead, *words, (proto or "").lower() if split else "") if x)
         protos = ["TCP", "UDP"] if svc["proto"] == "TCP/UDP" else [svc["proto"]] if svc["proto"] else [None]
         ranges = (_ports(svc["ports"]) or [None]) if svc["proto"] in ("TCP", "UDP", "TCP/UDP") else [None]
         combos = [(p, r) for p in protos for r in ranges]  # a condition holds one protocol and one port range
@@ -471,14 +488,16 @@ def build_preview(design: dict, ctx: dict) -> dict:
                 for proto, rng in combos:
                     policies.append(_policy(name, len(policies) + 1, svc, proto, rng, "Drop", ipaddress.IPv4Network(net),
                                             f"rule {i}: keep {_svc_label(svc)} off local addresses",
-                                            ("no-" + tail(proto)) if own else tail(proto, "lan")))
+                                            ("no-" + tail(proto)) if own else tail(proto, "lan"), inbound))
         for lbl, net in dests:
             for proto, rng in combos:
                 # Say which part of the rule this is, so a rule split over TCP and UDP doesn't show as "rule 2" twice.
                 rtxt = (f"{rng[0]}" if rng[0] == rng[1] else f"{rng[0]}-{rng[1]}") if isinstance(rng, tuple) and len(ranges) > 1 else ""
                 part = " ".join(x for x in ((proto or "") if len(protos) > 1 else "", rtxt) if x) if len(combos) > 1 else ""
-                why = f"rule {i}: {'allow' if action == 'Accept' else 'block'} {_svc_label(svc)} to {lbl}" + (f" ({part})" if part else "")
-                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, why, tail(proto)))
+                verb = "allow" if action == "Accept" else "block"
+                why = (f"rule {i}: {verb} {lbl} connecting in to {_svc_label(svc)} (replies by source port)" if inbound
+                       else f"rule {i}: {verb} {_svc_label(svc)} to {lbl}") + (f" ({part})" if part else "")
+                policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, net, why, tail(proto), inbound))
 
     warnings.extend(_shadowed(rules, gw_ip, ha_ip, nets, iana, extra))
     ends_blocked = bool(rules) and _is_block_all(rules[-1])
@@ -521,7 +540,8 @@ def build_preview(design: dict, ctx: dict) -> dict:
     for p in policies:
         svc_name = p.pop("svc_name")
         l4 = p["policy"]["condition"].get("l4Services") or {}
-        rng = l4.get("dstPortRange")
+        side = "src" if l4.get("srcPortRange") else "dst"
+        rng = l4.get(f"{side}PortRange")
         if not rng:
             continue
         a, b = (int(x) for x in rng.split(":"))
@@ -530,7 +550,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
             label = re.sub(r"\s*\(.*\)$", "", svc_name).strip() or "Custom"
             new_ports[key] = {"name": f"{label} ({a})" if a == b else f"{label} ({a}-{b})", "protocol": key[0],
                               "startPort": a, "endPort": None if a == b else b}
-        l4["dstPortName"] = port_idx.get(key) or new_ports[key]["name"]
+        l4[f"{side}PortName"] = port_idx.get(key) or new_ports[key]["name"]
     if new_ports:
         notes.append(f"{len(new_ports)} service port(s) aren't in Cirrus yet and would be added: "
                      + ", ".join(f"{v['name']} {v['protocol']}" for v in new_ports.values()) + ".")
@@ -573,6 +593,94 @@ def build_preview(design: dict, ctx: dict) -> dict:
         "rule_precedence": rule_prec,
         "requests": requests if not errors else [],
     }
+
+
+def _is_catch_all_drop(pol: dict) -> bool:
+    """A live policy that drops everything: no service, and no addresses or 0.0.0.0/0 both ways."""
+    cond = pol.get("condition") or {}
+    l3 = cond.get("l3Ips") or {}
+    l4 = {k: v for k, v in (cond.get("l4Services") or {}).items() if v}
+    wide = all(l3.get(k) in (None, "", "0.0.0.0") for k in ("srcIpAddress", "srcMask", "dstIpAddress", "dstMask"))
+    return ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "DROP" and not l4 and wide
+
+
+def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dict, list_name_: str, list_members: list[str]) -> dict:
+    """Add rules to a UNP the designer made, without touching its existing rules.
+    design: the stored design; new_rules: rules in the design format; live: the list's policies as Cirrus has them
+    now (name, precedence, condition, action); list_members: the list's policy names now.
+    The new rules go after the existing ones and above a final block-everything rule, in the free precedence
+    numbers between them. Returns {ok, errors, warnings, notes, summary, requests, new_policies, ...}. Sends nothing."""
+    unp = design.get("name") or ""
+    out = {"ok": False, "errors": [], "warnings": [], "notes": [], "summary": [], "requests": [], "policy_count": 0,
+           "new_policies": [], "rule_precedence": {}}
+    if not new_rules:
+        out["errors"].append("Add at least one rule.")
+        return out
+    if not live:
+        out["errors"].append(f"Couldn't read {list_name_}'s current rules from Cirrus, so there's nowhere safe to put new ones.")
+        return out
+    sub = {**ctx, "unps": [u for u in ctx.get("unps") or [] if u.lower() != unp.lower()]}
+    pv = build_preview({**design, "rules": new_rules, "default_deny": False}, sub)
+    out["errors"] = pv["errors"]
+    out["warnings"] = [w for w in pv["warnings"] if w.startswith("Rule ")]
+    out["notes"] = [n for n in pv["notes"] if n.startswith("Rule ") or "service port" in n]
+    if out["errors"]:
+        return out
+    ports = [q for q in pv["requests"] if q["path"].endswith("/service-ports")]
+    pols = [q for q in pv["requests"] if q["path"].endswith("/unified-policies")]
+
+    # Where they go: below every existing rule, above a final catch-all drop (if the list ends with one).
+    ordered = sorted(live, key=lambda p: p.get("precedence") or 0, reverse=True)
+    last = ordered[-1]
+    if _is_catch_all_drop(last):
+        hi = ordered[-2].get("precedence") if len(ordered) > 1 else 65535
+        lo = last.get("precedence") or 0
+        where = f"after the existing rules, above {last.get('name')} (block everything else)"
+    else:
+        hi, lo = last.get("precedence") or 0, 0
+        where = "after the existing rules (the list has no final block rule)"
+    free = list(range(hi - 1, lo, -1))
+    if len(pols) > len(free):
+        out["errors"].append(f"{len(pols)} new switch rules but only {len(free)} free precedence numbers between {lo} and {hi}; "
+                             "recreate the UNP with the new rules instead.")
+        return out
+
+    # Numbers continue from the highest NN already used in the list's names.
+    base = unp[: POLICY_NAME_MAX - 3]
+    used = [int(m.group(1)) for p in live if (m := re.match(rf"^{re.escape(base)}-(\d\d)(?:-|$)", p.get("name") or ""))]
+    start = (max(used) if used else len(live)) + 1
+    if start + len(pols) - 1 > 99:
+        out["errors"].append("The rule numbers would pass 99; recreate the UNP instead.")
+        return out
+    taken = {p.get("name") for p in live}
+    new_names = []
+    for k, q in enumerate(pols):
+        pol = q["body"]["policy"]
+        old = pol["name"]
+        new = f"{base}-{start + k:02d}" + old[len(f"{base}-{k + 1:02d}"):]
+        if new in taken:
+            out["errors"].append(f"{new} already exists in the list.")
+        pol["name"], pol["precedence"] = new, free[k]
+        new_names.append(new)
+        q["purpose"] = re.sub(r"^Switch rule: ", f"Switch rule {new} (precedence {free[k]}): ", q["purpose"])
+    if out["errors"]:
+        return out
+
+    offset = len(design.get("rules") or [])
+    out["summary"] = [re.sub(r"^(\d+)\.", lambda m: f"{int(m.group(1)) + offset}.", s) for s in pv["summary"]]
+    out["notes"].append(f"The new rules go {where}: precedence {free[len(pols) - 1]}–{free[0]}. Existing rules are not changed.")
+    out["notes"].append("Changes reach the switches at their next rediscovery, which can take up to an hour.")
+    org = ctx.get("org_id") or "{orgId}"
+    members = [*list_members, *new_names]
+    out["requests"] = [*ports, *pols, {
+        "method": "PUT", "path": f"/ov/v1/organizations/{org}/network-configuration/unified-policy-lists",
+        "purpose": f"Add the {len(new_names)} new rule{'s' if len(new_names) > 1 else ''} to the policy list {list_name_}",
+        "body": {"policyList": {"name": list_name_, "policies": members}}}]
+    out.update(ok=True, policy_count=len(pols), new_policies=new_names, list=list_name_,
+               # The preview numbered its rules (total - index) * 10; map those onto the real numbers used here.
+               rule_precedence={str(int(k) + offset): [free[len(pols) - a // 10], free[len(pols) - b // 10]]
+                                for k, (a, b) in pv["rule_precedence"].items() if k != "deny"})
+    return out
 
 
 def created_names(preview: dict) -> dict:
@@ -668,7 +776,7 @@ def _shadowed(rules: list[dict], gw_ip, ha_ip, nets: dict, iana: dict, extra: di
 
 
 def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int] | None, action: str,
-            dst: ipaddress.IPv4Network | None, why: str, tail: str = "rule") -> dict:
+            dst: ipaddress.IPv4Network | None, why: str, tail: str = "rule", inbound: bool = False) -> dict:
     cond: dict[str, Any] = {}
     if dst is not None and dst.prefixlen:
         addr, mask = _mask(dst)
@@ -679,7 +787,9 @@ def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int]
         cond["l4Services"] = {"protocol": proto}
         if rng:
             a, b = rng
-            cond["l4Services"]["dstPortRange"] = f"{a}:{b}"  # Cirrus stores "22:22" even for one port
+            # Cirrus stores "22:22" even for one port. An inbound rule matches the device's replies, whose source
+            # port is the service port (srcPortRange mirrors dstPortRange; unverified until a create is read back).
+            cond["l4Services"]["srcPortRange" if inbound else "dstPortRange"] = f"{a}:{b}"
     if not cond:
         # "Anything to anywhere": Cirrus stores it as 0.0.0.0/0 both ways (from a hand-built "Drop everything").
         cond["l3Ips"] = {"srcIpAddress": "0.0.0.0", "srcMask": "0.0.0.0", "dstIpAddress": "0.0.0.0", "dstMask": "0.0.0.0"}
