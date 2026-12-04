@@ -2977,7 +2977,15 @@ class OvCirrusNetworkMap extends HTMLElement {
       <form class="regform" data-desform>
         ${d.append ? `<div class="destargets"><div class="sublabel">Adding rules to <b>${esc(d.append.name)}</b> <span class="muted">(policy list ${esc(d.append.list || "")}; its rules stay as they are)</span>
           <button type="button" class="act ghost" data-desappendcancel>Back to a new UNP</button></div>
-          <div class="dessum">${(d.append.summary || []).map((x) => `<div class="muted">${esc(x)}</div>`).join("")}</div>
+          ${d.append.rules?.length
+            ? `<div class="sublabel">Switch rules in Cirrus now <span class="muted">(highest precedence first; tick any to remove)</span></div>
+          <div class="dessum">${d.append.rules.map((r) => `<label class="check"><input type="checkbox" data-desrm="${esc(r.name)}" ${(d.append.rm || []).includes(r.name) ? "checked" : ""} ${d.applying ? "disabled" : ""}> <span class="mono">${esc(r.name)}</span> <span class="muted">· ${esc(String(r.precedence ?? "?"))} · ${esc(r.text)}</span></label>`).join("")}</div>
+          <div class="row"><button type="button" class="act ghost" data-desrmgo ${!(d.append.rm || []).length || d.applying ? "disabled" : ""} title="Take the ticked rules out of the policy list and delete them from Cirrus. You see exactly what will be sent and confirm first.">${d.applying === "rm" ? "Removing in Cirrus…" : `Remove ticked from Cirrus (${(d.append.rm || []).length})`}</button></div>`
+            : `<div class="dessum">${(d.append.summary || []).map((x) => `<div class="muted">${esc(x)}</div>`).join("")}</div>`}
+          ${d.rmRes ? `<div class="regresult"><div class="regmsgs ${d.rmRes.ok ? "" : "bad"}"><b>${d.rmRes.ok ? `Removed ${d.rmRes.summary?.length || 0} rule${d.rmRes.summary?.length === 1 ? "" : "s"} from ${esc(d.rmRes.list || "")}${d.rmRes.list_count != null ? ` (${d.rmRes.list_count} left)` : ""}.` : "Not removed."}</b>
+            ${[...(d.rmRes.errors || []), ...(d.rmRes.warnings || [])].length ? `<ul>${[...(d.rmRes.errors || []), ...(d.rmRes.warnings || [])].map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
+            ${d.rmRes.still_listed?.length ? `<div>Still in the list when read back: ${esc(d.rmRes.still_listed.join(", "))}</div>` : ""}</div>
+            ${d.rmRes.steps?.length ? stepList(d.rmRes.steps) : ""}</div>` : ""}
           <div class="muted">New rules go after these and above the final “block everything else” rule.</div></div>` : `
         <label>Name<input data-des="name" value="${esc(f.name)}" placeholder="e.g. Guest-Internet" required></label>
         <label>VLAN<select data-des="vlan">${opt("", "None: AP groups use the SSID's VLAN", f.vlan === "")}${vlanNets
@@ -3003,9 +3011,9 @@ class OvCirrusNetworkMap extends HTMLElement {
         return this._render();
       }
       d.saved = d.saved || JSON.parse(JSON.stringify(d.form));
-      d.append = { name, list: res.list, summary: res.summary };
+      d.append = { name, list: res.list, summary: res.summary, rules: res.rules || [], rm: [] };
       d.form = { ...d.form, name, rules: [], template: "" };
-      d.preview = d.applyRes = d.numbers = null;
+      d.preview = d.applyRes = d.numbers = d.rmRes = null;
       d.err = null;
     } catch (err) {
       d.err = `Couldn't load ${name}: ${err?.message || err}`;
@@ -3017,7 +3025,43 @@ class OvCirrusNetworkMap extends HTMLElement {
     const d = this._des;
     if (!d) return;
     if (d.saved) d.form = d.saved;
-    d.saved = d.append = d.preview = d.applyRes = d.numbers = null;
+    d.saved = d.append = d.preview = d.applyRes = d.numbers = d.rmRes = null;
+    this._render();
+  }
+
+  async _desRemoveRules() {
+    const d = this._des, site = this._sites?.[this._siteIdx], ap = d?.append;
+    if (!site || !ap?.rm?.length) return;
+    const call = { type: "ovcirrus/unp_design_remove", entry_id: site.entry_id, name: ap.name, policies: ap.rm };
+    let pv;
+    try {
+      pv = await this._hass.callWS(call);
+    } catch (err) {
+      d.rmRes = { ok: false, errors: [`${err?.message || err}`] };
+      return this._render();
+    }
+    if (!pv.ok) {
+      d.rmRes = pv;
+      return this._render();
+    }
+    const reqs = pv.requests.map((q) => `• ${q.method === "PUT" ? "Update" : "Delete"}: ${q.purpose}`).join("\n");
+    const warn = [...(pv.warnings || []), ...(pv.notes || [])].map((w) => `! ${w}`).join("\n");
+    if (!window.confirm(`Remove from "${ap.name}" in Cirrus?\n\n${pv.summary.join("\n")}\n\n${reqs}${warn ? `\n\n${warn}` : ""}`)) return;
+    d.applying = "rm";
+    this._render();
+    try {
+      d.rmRes = await this._hass.callWS({ ...call, confirm: ap.name });
+    } catch (err) {
+      d.rmRes = { ok: false, errors: [`${err?.message || err}`], steps: [] };
+    }
+    try {
+      const res = await this._hass.callWS({ type: "ovcirrus/unp_design_load", entry_id: site.entry_id, name: ap.name });
+      if (res.ok) Object.assign(ap, { summary: res.summary, rules: res.rules || [], rm: [] });
+    } catch (err) {
+      /* keep the old view */
+    }
+    await this._desReload(site);
+    d.applying = false;
     this._render();
   }
 
@@ -3164,6 +3208,15 @@ class OvCirrusNetworkMap extends HTMLElement {
     root.querySelectorAll("[data-desdelete]").forEach((b) => b.addEventListener("click", () => this._desDelete(b.dataset.desdelete)));
     root.querySelectorAll("[data-desappend]").forEach((b) => b.addEventListener("click", () => this._desAppendStart(b.dataset.desappend)));
     root.querySelector("[data-desappendcancel]")?.addEventListener("click", () => this._desAppendStop());
+    root.querySelectorAll("[data-desrm]").forEach((el) => el.addEventListener("change", () => {
+      const ap = d.append;
+      if (!ap) return;
+      const n = el.dataset.desrm;
+      ap.rm = el.checked ? [...new Set([...(ap.rm || []), n])] : (ap.rm || []).filter((x) => x !== n);
+      d.rmRes = null;
+      this._render();
+    }));
+    root.querySelector("[data-desrmgo]")?.addEventListener("click", () => this._desRemoveRules());
     root.querySelector("[data-des='name']")?.addEventListener("change", (ev) => {
       d.form.name = ev.target.value.trim();
       dirty();

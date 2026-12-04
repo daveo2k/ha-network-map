@@ -604,6 +604,84 @@ def _is_catch_all_drop(pol: dict) -> bool:
     return ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "DROP" and not l4 and wide
 
 
+def _cidr(ip: Any, mask: Any) -> str | None:
+    """'192.168.69.0' + '255.255.255.0' -> '192.168.69.0/24'; None for no address or 0.0.0.0/0."""
+    if not ip or ip == "0.0.0.0":
+        return None
+    try:
+        return str(ipaddress.ip_network(f"{ip}/{mask or '255.255.255.255'}", strict=False))
+    except ValueError:
+        return f"{ip}/{mask}"
+
+
+def describe_policy(pol: dict) -> str:
+    """One line for a live switch rule, e.g. 'Allow TCP 443 to anywhere' or 'Block ICMP to 10.0.0.0/8'."""
+    cond = pol.get("condition") or {}
+    l3 = cond.get("l3Ips") or {}
+    l4 = cond.get("l4Services") or {}
+    act = "Allow" if ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "ACCEPT" else "Block"
+    proto = (l4.get("protocol") or "").upper()
+
+    def ports(r: Any) -> str:
+        a, _, b = str(r).partition(":")
+        return a if not b or a == b else f"{a}-{b}"
+
+    if l4.get("srcPortRange"):
+        svc = f"replies from {proto} {ports(l4['srcPortRange'])}".replace("  ", " ")
+    elif l4.get("dstPortRange"):
+        svc = f"{proto} {ports(l4['dstPortRange'])}".strip()
+    else:
+        svc = proto or "everything"
+    dst = _cidr(l3.get("dstIpAddress"), l3.get("dstMask")) or "anywhere"
+    src = _cidr(l3.get("srcIpAddress"), l3.get("srcMask"))
+    return f"{act} {svc} to {dst}" + (f" from {src}" if src else "")
+
+
+def build_remove(live: list[dict], list_members: list[str], names: list[str], list_name_: str, org: str,
+                 shared: set[str] | None = None) -> dict:
+    """Take switch rules out of a UNP's policy list: the list is updated without them, then the rules themselves
+    are deleted (unless another policy list also uses one, which is left in Cirrus). Sends nothing.
+    live: the list's policies now; list_members: its member names now; shared: rule names other lists use."""
+    out = {"ok": False, "errors": [], "warnings": [], "notes": [], "summary": [], "requests": [], "list": list_name_,
+           "removed": [], "kept": []}
+    names = list(dict.fromkeys(n for n in names if n))
+    if not names:
+        out["errors"].append("Tick at least one rule to remove.")
+        return out
+    missing = [n for n in names if n not in list_members]
+    if missing:
+        out["errors"].append(f"Not in {list_name_} now: {', '.join(missing)}.")
+        return out
+    left = [m for m in list_members if m not in names]
+    if not left:
+        out["errors"].append(f"That would empty {list_name_}; delete the UNP instead.")
+        return out
+    by = {p.get("name"): p for p in live}
+    for n in sorted(names, key=lambda n: -((by.get(n) or {}).get("precedence") or 0)):
+        p = by.get(n) or {}
+        out["summary"].append(f"Remove {n} (precedence {p.get('precedence', '?')}): {describe_policy(p) if p else 'rule not readable'}")
+        if p and _is_catch_all_drop(p):
+            out["warnings"].append(f"{n} blocks everything no other rule allows. Without it the UNP allows all other traffic.")
+    shared = shared or set()
+    out["kept"] = [n for n in names if n in shared]
+    out["removed"] = [n for n in names if n not in shared]
+    if out["kept"]:
+        out["notes"].append(f"Another policy list also uses {', '.join(out['kept'])}, so it's taken out of {list_name_} but not deleted.")
+    base = f"/ov/v1/organizations/{org}/network-configuration"
+    out["requests"].append({"method": "PUT", "path": f"{base}/unified-policy-lists",
+                            "purpose": f"Take {len(names)} rule{'s' if len(names) > 1 else ''} out of the policy list {list_name_}",
+                            "body": {"policyList": {"name": list_name_, "policies": left}}})
+    ids = [(by.get(n) or {}).get("id") for n in out["removed"]]
+    ids = [int(i) if str(i).isdigit() else i for i in ids if i is not None]
+    if ids:
+        out["requests"].append({"method": "DELETE", "path": f"{base}/unified-policies",
+                                "purpose": f"Delete the {len(ids)} removed switch rule{'s' if len(ids) > 1 else ''}",
+                                "body": {"ids": ids}})
+    out["notes"].append("Changes reach the switches at their next rediscovery, which can take up to an hour.")
+    out["ok"] = True
+    return out
+
+
 def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dict, list_name_: str, list_members: list[str]) -> dict:
     """Add rules to a UNP the designer made, without touching its existing rules.
     design: the stored design; new_rules: rules in the design format; live: the list's policies as Cirrus has them

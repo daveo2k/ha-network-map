@@ -1377,13 +1377,78 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if not rec or rec.get("partial") or not rec.get("design"):
             return {"ok": False, "errors": [f"{name} wasn't fully created by this designer, so it can't be edited here."]}
         pv = designer.build_preview({**rec["design"], "name": name}, {**await self._designer_ctx(), "unps": []})
+        rules: list[dict] = []
+        if rec.get("list"):
+            live, _, _, _ = await self._designer_live_list(rec["list"])
+            rules = [{"name": p.get("name"), "precedence": p.get("precedence"), "text": designer.describe_policy(p)}
+                     for p in sorted(live, key=lambda p: -(p.get("precedence") or 0))]
         return {"ok": True, "name": name, "list": rec.get("list"), "design": rec["design"], "summary": pv["summary"],
-                "policies": rec.get("policies") or []}
+                "policies": rec.get("policies") or [], "rules": rules}
+
+    async def async_designer_remove_rules(self, name: str, names: list[str], apply: bool = False) -> dict:
+        """Take switch rules out of a UNP this designer made: its policy list is updated without them, then they're
+        deleted (unless another list uses one). Without apply it only previews. If the list update is refused,
+        nothing has changed; a refused delete leaves the rule in Cirrus, unused."""
+        rec = self.store.designed_unps.get(name)
+        if not rec or rec.get("partial") or not rec.get("list"):
+            return {"ok": False, "errors": [f"{name} wasn't fully created by this designer (with a policy list), so rules can't be removed here."],
+                    "steps": [], "requests": []}
+        live, members, row, _ = await self._designer_live_list(rec["list"])
+        if row is None:
+            return {"ok": False, "errors": [f"The policy list {rec['list']} isn't in Cirrus any more."], "steps": [], "requests": []}
+        shared: set[str] = set()
+        for r in await self.client.get_policy_lists(self.org_id):
+            if designer.row_name_id(r)[0] == rec["list"]:
+                continue
+            obj = (r.get("policyList") if isinstance(r.get("policyList"), dict) else r) or {}
+            for m in obj.get("policies") or obj.get("policiesData") or []:
+                shared.add(m if isinstance(m, str) else (m or {}).get("name"))
+        pv = designer.build_remove(live, members, names, rec["list"], self.org_id, shared)
+        if not apply or not pv["ok"]:
+            return pv
+        steps: list[dict] = []
+        for q in pv["requests"]:
+            alts = []
+            if q["method"] == "PUT":
+                lid = designer.row_name_id(row)[1]
+                if lid is not None:
+                    alts.append({"policyList": {**q["body"]["policyList"], "id": lid}})
+            err = None
+            for b in (q["body"], *alts):
+                try:
+                    await self.client.send(q["method"], q["path"], b)
+                    err = None
+                    break
+                except Exception as e:  # noqa: BLE001 - report it
+                    err = e
+                    if "HTTP 400" not in str(e):
+                        break
+            if err is not None:
+                _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
+                steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
+                if q["method"] == "PUT":
+                    return {**pv, "ok": False, "steps": steps, "errors": [f"Cirrus refused the list update, so nothing changed: {err}"]}
+                pv["warnings"].append("The rules are out of the list (so they no longer apply) but Cirrus didn't delete them.")
+                break
+            steps.append({"purpose": q["purpose"], "ok": True})
+        gone = set(names)
+        rec["policies"] = [p for p in rec.get("policies") or [] if p not in gone]
+        rec["removed"] = [*(rec.get("removed") or []), *names]
+        await self.store.async_save()
+        _, members_after, _, _ = await self._designer_live_list(rec["list"])
+        self._topology_at = 0.0
+        await self.async_request_refresh()
+        return {**pv, "ok": True, "steps": steps, "errors": [], "name": name,
+                "still_listed": [n for n in names if n in members_after], "list_count": len(members_after)}
 
     async def _designer_live_list(self, list_name: str) -> tuple[list[dict], list[str], dict | None, dict]:
         """The policy list as Cirrus has it now: (its policies, member names, the list row, all policies by name)."""
         pols, lists = await asyncio.gather(self.client.get_unified_policies(self.org_id), self.client.get_policy_lists(self.org_id))
-        by_name = {designer.row_name_id(r)[0]: (r.get("policy") if isinstance(r.get("policy"), dict) else r) for r in pols}
+        by_name = {}
+        for r in pols:
+            n, i = designer.row_name_id(r)
+            pol = r.get("policy") if isinstance(r.get("policy"), dict) else r
+            by_name[n] = {**pol, "id": i} if i is not None and pol.get("id") is None else pol
         row = next((r for r in lists if designer.row_name_id(r)[0] == list_name), None)
         obj = (row.get("policyList") if isinstance((row or {}).get("policyList"), dict) else row) or {}
         raw = obj.get("policies") or obj.get("policiesData") or []
