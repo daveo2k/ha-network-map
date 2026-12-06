@@ -1501,6 +1501,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             for m in obj.get("policies") or obj.get("policiesData") or []:
                 shared.add(m if isinstance(m, str) else (m or {}).get("name"))
         pv = designer.build_remove(live, members, names, rec["list"], self.org_id, shared)
+        if pv["ok"]:
+            await self._designer_add_resend(pv, name, rec["list"])
         if not apply or not pv["ok"]:
             return pv
         steps: list[dict] = []
@@ -1514,13 +1516,18 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             if err is not None:
                 _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
                 steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
+                if q.get("soft"):
+                    steps[-1]["soft"] = True
+                    pv["warnings"].append(f"Cirrus refused re-sending the UNP ({err}); the list is updated in Cirrus, "
+                                          "but check the switch has the new rules.")
+                    continue
                 if q["method"] == "PUT":
                     return {**pv, "ok": False, "steps": steps, "errors": [f"Cirrus refused the list update, so nothing changed: {err}"]}
                 pv["warnings"].append("The rules are out of the list (so they no longer apply) but Cirrus didn't delete them.")
                 break
             steps.append({"purpose": q["purpose"], "ok": True})
         # A rule Cirrus wouldn't delete stays on the record, so deleting the UNP later still cleans it up.
-        gone = set(names) if all(s["ok"] for s in steps) else set(names) - set(pv["removed"])
+        gone = set(names) if all(s["ok"] or s.get("soft") for s in steps) else set(names) - set(pv["removed"])
         rec["policies"] = [p for p in rec.get("policies") or [] if p not in gone]
         rec["removed"] = [*(rec.get("removed") or []), *names]
         await self.store.async_save()
@@ -1561,6 +1568,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         if row is None:
             return {"ok": False, "errors": [f"The policy list {rec['list']} isn't in Cirrus any more."], "steps": [], "requests": []}
         pv = designer.build_append(design, rules, live, await self._designer_ctx(), rec["list"], members)
+        if pv["ok"]:
+            await self._designer_add_resend(pv, name, rec["list"])
         if not apply or not pv["ok"]:
             return pv
         clash = [n for n in pv["new_policies"] if n in by_name]
@@ -1575,6 +1584,10 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             except Exception as err:  # noqa: BLE001 - report it, undo below
                 _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
                 steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
+                if q.get("soft"):
+                    pv["warnings"].append(f"Cirrus refused re-sending the UNP ({err}); the list is updated in Cirrus, "
+                                          "but check the switch has the new rules.")
+                    continue
                 undo = await self._designer_remove(done)
                 return {**pv, "ok": False, "steps": steps, "undo": undo,
                         "errors": [f"Cirrus refused step {len(steps)} ({q['purpose']}): {err}"]}
@@ -1678,9 +1691,13 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         return {**pv, "ok": True, "steps": steps, "errors": [], "name": name, "read_back": read_back,
                 "list_count": len(members_after), "missing": [n for n in made if n not in members_after]}
 
-    async def _designer_add_resend(self, pv: dict, unp: str, list_name: str, members: list[str]) -> None:
+    async def _designer_add_resend(self, pv: dict, unp: str, list_name: str, members: list[str] | None = None) -> None:
         """Put a re-send of the UNP straight after the policy list update in pv's requests (see
-        designer.arp_resend). If the UNP can't be read, the run goes ahead without it, with a warning."""
+        designer.arp_resend). members: the list's members after the run (default: from that update).
+        If the UNP can't be read, the run goes ahead without it, with a warning."""
+        if members is None:
+            put = next((r for r in pv["requests"] if r["method"] == "PUT" and "policyList" in (r.get("body") or {})), None)
+            members = list(((put or {}).get("body") or {}).get("policyList", {}).get("policies") or [])
         try:
             rows = await self.client.get_access_role_profiles(self.org_id)
             row = next((r for r in rows if (r.get("arp") or r).get("arpName") == unp or r.get("name") == unp), None)
