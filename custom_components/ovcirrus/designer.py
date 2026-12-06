@@ -1378,3 +1378,45 @@ def _preview_assignments(pv: dict) -> list[dict]:
         if q.get("path", "").endswith("/unified-policy-lists") and (q.get("body") or {}).get("assignment"):
             return list_assignments(q["body"]["assignment"])
     return []
+
+
+# Plain settings of an existing UNP sent back unchanged when it is re-sent (never its rules or captive portal).
+ARP_RESEND_KEEP = ("arpName", "mappingType", "authFlag", "mobileTag", "redirectStatus", "dhcpOption82Status", "childStatus",
+                   "inactivityInterval", "clientSessionLogging", "walledGarden", "clientIsolationAllowedList",
+                   "bandwidthControl", "useExistingAclAndQos", "useExistingLocationPolicy", "useExistingPeriodPolicy")
+
+
+def arp_resend(detail: dict, list_name_: str, members: list[str], org: str) -> dict | None:
+    """Re-send a UNP after its policy list changed. Seen live: a list update Cirrus reports SUCCESSFUL can leave
+    the switch on the old rules; pushing the UNP again (as re-applying it in the web app does) is what reached
+    the switch. detail: the UNP as Cirrus returns it by name or id ({arp, assignments}). Every switch / group
+    assignment is sent back as it is, so none is dropped. None when the UNP has no assignment to push to."""
+    src = detail.get("arp") if isinstance(detail.get("arp"), dict) else detail
+    name = src.get("arpName") or src.get("name")
+    out_assign: list[dict] = []
+    for a in detail.get("assignments") or []:
+        if not isinstance(a, dict):
+            continue
+        vt = a.get("vlanTunnelMapping") or {}
+        entry = {"mode": a.get("mode"), "assignmentType": "ASSIGN"}
+        if a.get("mode") == "DEVICE_MAC" and a.get("deviceMac"):
+            entry["deviceMac"] = a["deviceMac"]
+        elif a.get("mode") == "DEVICE_GROUP" and (a.get("groupId") or (a.get("group") or {}).get("id")):
+            entry["groupId"] = a.get("groupId") or a["group"]["id"]
+        else:
+            continue
+        if vt:
+            entry["vlanTunnelMapping"] = {"mappingType": vt.get("mappingType") or "Vlan",
+                                          "useExistingTunnel": bool(vt.get("useExistingTunnel")),
+                                          **({"vlans": [str(v) for v in vt["vlans"]]} if vt.get("vlans") else {}),
+                                          **({k: vt[k] for k in ("tunnelName", "tunnelId") if vt.get(k)})}
+        out_assign.append(entry)
+    if not name or not out_assign:
+        return None
+    arp = {k: src[k] for k in ARP_RESEND_KEEP if k in src}
+    arp.update({"arpName": name, "useExistingPolicyList": True, "policyList": {"name": list_name_, "policies": list(members)}})
+    arp.setdefault("mappingType", "Vlan")
+    where = ", ".join(a.get("deviceMac") or a.get("groupId") for a in out_assign)
+    return {"method": "PUT", "path": f"/ov/v1/organizations/{org}/network-configuration/arps",
+            "purpose": f"Re-send the UNP {name} so the switch picks up the new list ({where})",
+            "soft": True, "body": {"arp": arp, "assignments": out_assign}}

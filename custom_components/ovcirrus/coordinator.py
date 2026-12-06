@@ -1629,6 +1629,8 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 shared.add(m if isinstance(m, str) else (m or {}).get("name"))
         made_names = set(rec.get("policies") or []) | {n for n in members if n.startswith(name[: designer.POLICY_NAME_MAX - 4] + "-")}
         pv = designer.build_rebuild(design, live, members, sorted(made_names), await self._designer_ctx(), rec["list"], shared, set(by_name))
+        if pv["ok"]:
+            await self._designer_add_resend(pv, name, rec["list"], pv["new_policies"])
         if not apply or not pv["ok"]:
             return pv
         clash = [n for n in pv["new_policies"] if n in by_name]
@@ -1644,6 +1646,10 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             except Exception as err:  # noqa: BLE001 - report it; undo if the list still uses the old rules
                 _LOGGER.warning("Designer: Cirrus refused '%s': %s", q["purpose"], err)
                 steps.append({"purpose": q["purpose"], "ok": False, "error": str(err)})
+                if q.get("soft"):
+                    pv["warnings"].append(f"Cirrus refused re-sending the UNP ({err}); the list is updated in Cirrus, "
+                                          "but check the switch has the new rules.")
+                    continue
                 if not switched:
                     undo = await self._designer_remove(done)
                     return {**pv, "ok": False, "steps": steps, "undo": undo,
@@ -1671,6 +1677,25 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         await self.async_request_refresh()
         return {**pv, "ok": True, "steps": steps, "errors": [], "name": name, "read_back": read_back,
                 "list_count": len(members_after), "missing": [n for n in made if n not in members_after]}
+
+    async def _designer_add_resend(self, pv: dict, unp: str, list_name: str, members: list[str]) -> None:
+        """Put a re-send of the UNP straight after the policy list update in pv's requests (see
+        designer.arp_resend). If the UNP can't be read, the run goes ahead without it, with a warning."""
+        try:
+            rows = await self.client.get_access_role_profiles(self.org_id)
+            row = next((r for r in rows if (r.get("arp") or r).get("arpName") == unp or r.get("name") == unp), None)
+            arp_id = (row or {}).get("id") or ((row or {}).get("arp") or {}).get("id")
+            detail = await self.client.get_access_role_profile(self.org_id, arp_id) if arp_id is not None else {}
+        except CirrusError as err:
+            detail, row = {}, None
+            _LOGGER.debug("Designer: couldn't read the UNP %s: %s", unp, err)
+        q = designer.arp_resend(detail, list_name, members, self.org_id) if detail else None
+        if q is None:
+            pv["warnings"].append(f"Couldn't read {unp}'s switch assignments, so it won't be re-sent; "
+                                  "the switch may keep the old rules until it is re-applied in Cirrus.")
+            return
+        at = next((i for i, r in enumerate(pv["requests"]) if r["method"] == "PUT" and "policyList" in (r.get("body") or {})), None)
+        pv["requests"].insert(len(pv["requests"]) if at is None else at + 1, q)
 
     async def async_designer_delete(self, name: str, design: dict | None = None) -> dict:
         """Delete a UNP the designer created, with its policy list and policies (only ones made here).
