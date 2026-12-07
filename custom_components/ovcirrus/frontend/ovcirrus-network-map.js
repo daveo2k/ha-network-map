@@ -2378,19 +2378,20 @@ class OvCirrusNetworkMap extends HTMLElement {
     if (menu && menuScroll) menu.scrollTop = menuScroll;
     for (const [el, top] of outer) if (el.scrollTop !== top) el.scrollTop = top;
     if (document.scrollingElement && document.scrollingElement.scrollTop !== docTop) document.scrollingElement.scrollTop = docTop;
-    // The panel sits inside the card, so on a tall card scrolled down the page it used to open at the card's top,
-    // off screen. Open it at the top of what's on screen instead, and keep it there while it's redrawn.
+    // Open the panel at the top of what's on screen, whatever scrolled (the page, HA's view, or the card itself):
+    // measure where it actually lands and move it by the difference. Kept there while the same panel is redrawn.
     if (panelEl && !this.hasAttribute("phone")) {
       const key = `${this._form ? "form:" : ""}${this._selected}`;
       const card = panelEl.offsetParent;
       if (card) {
         panelEl.style.maxHeight = `min(70%, ${Math.max(240, window.innerHeight - 96)}px)`;
         if (key !== this._panelKey) {
-          const visTop = Math.max(56, ...outer.map(([el]) => el.getBoundingClientRect().top));
-          this._panelTop = Math.round(visTop - card.getBoundingClientRect().top + 12);
+          panelEl.style.top = "58px";
+          const want = Math.max(8, card.getBoundingClientRect().top + 58);
+          this._panelTop = 58 + Math.round(want - panelEl.getBoundingClientRect().top);
           this._panelKey = key;
         }
-        const room = card.clientHeight - panelEl.offsetHeight - 8;
+        const room = Math.max(card.clientHeight, card.scrollHeight) - panelEl.offsetHeight - 8;
         panelEl.style.top = `${Math.max(58, Math.min(this._panelTop, room))}px`;
       }
     } else if (!panelEl) this._panelKey = null;
