@@ -1189,9 +1189,10 @@ async def ws_policy_audit(hass: HomeAssistant, connection: websocket_api.ActiveC
     except Exception as err:  # noqa: BLE001
         connection.send_error(msg["id"], "cirrus_error", str(err))
         return
-    ipg, sgs, pss, ports = await asyncio.gather(opt(c.get_ip_groups), opt(c.get_service_groups),
-                                                opt(c.get_policy_services), opt(c.get_service_ports))
-    connection.send_result(msg["id"], designer.policy_audit(pols, lists, arps, ipg, sgs, pss, ports))
+    ipg, sgs, pss, ports, cats = await asyncio.gather(opt(c.get_ip_groups), opt(c.get_service_groups),
+                                                      opt(c.get_policy_services), opt(c.get_service_ports),
+                                                      opt(c.get_iot_categories))
+    connection.send_result(msg["id"], designer.policy_audit(pols, lists, arps, ipg, sgs, pss, ports, cats))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ovcirrus/ssid_inventory", vol.Required("entry_id"): str})

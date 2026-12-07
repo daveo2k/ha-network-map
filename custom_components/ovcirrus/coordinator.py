@@ -1512,7 +1512,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             return None
         dr = designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or [])
         dr["unp"] = await self._designer_unp_drift(name, rec, pv)
-        dr["objects"] = await self._designer_objects_drift(rec, live)
+        dr["objects"] = await self._designer_objects_drift(rec, live, name)
         dr["in_sync"] = dr["in_sync"] and not dr["unp"] and not dr["objects"]
         return dr
 
@@ -1546,7 +1546,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         return designer.unp_drift(body.get("arp") or {}, live_arp or {}, exp_t, detail.get("assignments") or [],
                                   rec.get("list"), lt)
 
-    async def _designer_objects_drift(self, rec: dict, live: list[dict]) -> list[str]:
+    async def _designer_objects_drift(self, rec: dict, live: list[dict], name: str | None = None) -> list[str]:
         """Edits inside the shared service groups and IP groups the rules use, against the snapshot taken when the
         designer last wrote or accepted them (taken now, and saved, when there's none yet)."""
         try:
@@ -1554,12 +1554,21 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         except CirrusError as err:
             _LOGGER.debug("Designer: couldn't read service/IP groups for drift: %s", err)
             return []
-        now = designer.objects_snapshot(live, sgs, ipgs)
-        if not isinstance(rec.get("objects"), dict):
+        try:
+            cats = await self.client.get_iot_categories(self.org_id)
+        except CirrusError as err:
+            _LOGGER.debug("Designer: couldn't read IoT categories for drift: %s", err)
+            cats = None
+        now = designer.objects_snapshot(live, sgs, ipgs, cats, name)
+        base = rec.get("objects")
+        if not isinstance(base, dict):
             rec["objects"] = now
             await self.store.async_save()
             return []
-        return designer.objects_drift(rec["objects"], now)
+        if "iot_categories" in now and "iot_categories" not in base:  # a snapshot from before categories were read
+            base["iot_categories"] = now["iot_categories"]
+            await self.store.async_save()
+        return designer.objects_drift(base, now)
 
     async def async_designer_adopt(self, name: str, apply: bool = False) -> dict:
         """Pull simple edits made in Cirrus back into a designed UNP's stored design, so a rebuild keeps them.
@@ -1584,7 +1593,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             # baseline (the rules keep naming the group, so nothing in the design changes).
             pv = designer.build_preview({**res["design"], "name": name, "common": common}, ctx)
             dr["unp"] = await self._designer_unp_drift(name, rec, pv) if pv.get("ok") else []
-            dr["objects"] = await self._designer_objects_drift(rec, live)
+            dr["objects"] = await self._designer_objects_drift(rec, live, name)
             res["left"] += [f"{x} Change it back in Cirrus; the designer doesn't hold UNP settings." for x in dr["unp"]]
             res["adopted"] += [f"{x[:-1]}; kept as it is now." for x in dr["objects"]]
             res["in_sync"] = bool(res.get("in_sync")) and not dr["unp"]

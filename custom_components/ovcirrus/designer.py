@@ -1022,9 +1022,20 @@ def unp_drift(expected_arp: dict, live_arp: dict, expected_targets: dict[str, st
     return lines
 
 
-def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: list | None) -> dict:
+def category_text(c: dict) -> list[str]:
+    """An IoT category's settings as short facts, for comparing and showing."""
+    out = [f"matches {', '.join(c.get('hierarchyMapping') or []) or c.get('fullPath') or 'nothing'}",
+           f"UNP {c.get('accessRoleProfile') or 'none'}", f"enforcement {'on' if c.get('enforcementStatus') else 'off'}"]
+    if c.get("macBased"):
+        out.append("MAC-based")
+    return out + [f"MAC {m}" for m in sorted(str(x).upper() for x in c.get("macMapping") or [])]
+
+
+def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: list | None,
+                     categories: list | None = None, unp: str | None = None) -> dict:
     """The shared building blocks this list's rules use, as they are now: each service group's members (policy
-    service -> protocol and port) and each IP group's ranges. Compared later to catch edits made inside them."""
+    service -> protocol and port) and each IP group's ranges; and the IoT categories that send devices to this UNP.
+    Compared later to catch edits made inside them."""
     sg_used, ipg_used = set(), set()
     for p in live:
         f = _flat(p)
@@ -1053,21 +1064,29 @@ def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: l
         g = _obj(g, "ipGroup")
         if g.get("name") in ipg_used:
             snap["ip_groups"][g["name"]] = sorted(group_cidrs(g))
+    if categories is not None and unp:
+        snap["iot_categories"] = {c.get("name"): category_text(c) for c in categories
+                                  if isinstance(c, dict) and c.get("accessRoleProfile") == unp}
     return snap
 
 
 def objects_drift(before: dict, now: dict) -> list[str]:
     """What changed inside the shared service groups and IP groups since the designer last ran."""
     lines = []
-    for kind, word in (("service_groups", "Service group"), ("ip_groups", "IP group")):
+    for kind, word in (("service_groups", "Service group"), ("ip_groups", "IP group"), ("iot_categories", "IoT category")):
+        if kind not in before or kind not in now:
+            continue  # not read then, or can't be read now: nothing to compare
         b, n = before.get(kind) or {}, now.get(kind) or {}
+        cat = kind == "iot_categories"
         for name in sorted(set(b) | set(n)):
             if name not in n:
-                if name in b:
-                    lines.append(f"{word} {name} is no longer used by these rules, or is gone.")
+                lines.append(f"{word} {name} " + ("no longer sends devices to this UNP, or is gone." if cat
+                                                  else "is no longer used by these rules, or is gone."))
                 continue
             if name not in b:
-                continue  # newly used: its rule shows as changed or added already
+                if cat:  # a rule naming a new group shows as changed already; a category has no rule
+                    lines.append(f"{word} {name} now sends devices to this UNP ({'; '.join(n[name])}).")
+                continue
             gone, new = sorted(set(b[name]) - set(n[name])), sorted(set(n[name]) - set(b[name]))
             if gone or new:
                 lines.append(f"{word} {name} changed in Cirrus: " + "; ".join(
@@ -1959,7 +1978,7 @@ def _member_names(obj: dict, *keys: str) -> list[str]:
 
 def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None = None,
                  service_groups: list | None = None, policy_services: list | None = None,
-                 service_ports: list | None = None) -> dict:
+                 service_ports: list | None = None, categories: list | None = None) -> dict:
     """Which Cirrus policy objects are in use and which aren't (a read; nothing is sent).
 
     A switch rule is used when a rule list holds it; a list when an Access Role Profile (UNP) points at it;
@@ -2039,6 +2058,12 @@ def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None
         "custom_service_ports": [{"name": p.get("name"), "id": p.get("id"), "protocol": p.get("protocol"),
                                   "port": p.get("startPort"), "used_by": port_use.get(p.get("name"), [])} for p in custom_ports],
     }
+    arp_names = {(_obj(a, "arp")).get("arpName") for a in arps or []}
+    out["iot_categories"] = None if categories is None else [
+        {"name": c.get("name"), "custom": c.get("type") == "CUSTOM", "matches": c.get("hierarchyMapping") or [],
+         "unp": c.get("accessRoleProfile") or None, "enforced": bool(c.get("enforcementStatus")),
+         "macs": len(c.get("macMapping") or []), "unp_missing": bool(c.get("accessRoleProfile")) and c.get("accessRoleProfile") not in arp_names}
+        for c in categories if isinstance(c, dict)]
     out["unused"] = {
         "rules": [r["name"] for r in rule_rows if not r["used"]],
         "rules_only_in_unused_lists": [r["name"] for r in rule_rows if r["used"] and not r["live"] and r["lists"]],

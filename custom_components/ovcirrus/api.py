@@ -372,6 +372,12 @@ class CirrusClient:
         rows = await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/configuration-groups/ip-groups", optional=True) or []
         return [(r.get("ipGroup") if isinstance(r.get("ipGroup"), dict) else r) for r in rows if isinstance(r, dict)]
 
+    async def get_iot_categories(self, org_id: str) -> list[dict]:
+        """Cirrus IoT categories (Configure > IoT): each built-in or custom category with the classification path
+        it matches, the MACs pinned to it, the UNP it sends matched devices to and whether that's enforced."""
+        rows = await self._get(f"/ov/v1/organizations/{org_id}/iot/category", optional=True) or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
     async def get_policy_services(self, org_id: str) -> list[dict]:
         """Cirrus policy services (a protocol plus a source and/or destination service port), raw rows."""
         return await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/policy-services", optional=True) or []
