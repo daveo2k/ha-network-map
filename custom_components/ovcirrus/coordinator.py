@@ -1304,6 +1304,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             "service_ports": ports or designer.CIRRUS_DEFAULT_PORTS,
             "service_ports_live": ports is not None,
             "ip_groups": await self._ip_groups(),
+            "policies": await self._all_policies(),
             **await self._svc_catalog(),
         }
 
@@ -1333,6 +1334,21 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 _LOGGER.debug("Could not read Cirrus IP groups: %s", err)
                 self._ipgroups = (now, None)
         return self._ipgroups[1]
+
+    async def _all_policies(self) -> list[dict] | None:
+        """Every switch rule in Cirrus (flattened, with id and precedence), read fresh so a shared Com- rule made a
+        moment ago is reused, not made twice; None when they can't be read (no shared rules then)."""
+        try:
+            rows = await self.client.get_unified_policies(self.org_id)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Could not read Cirrus switch rules: %s", err)
+            return None
+        out = []
+        for r in rows or []:
+            n, i = designer.row_name_id(r)
+            pol = r.get("policy") if isinstance(r.get("policy"), dict) else r
+            out.append({**pol, "name": n, **({"id": i} if i is not None else {})})
+        return out
 
     async def _designer_send(self, q: dict, state: dict) -> None:
         """Send one designer request. When Cirrus refuses the documented body with HTTP 400, other shapes are tried:
@@ -1473,14 +1489,27 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         rec = self.store.designed_unps.get(name)
         if not rec or rec.get("partial") or not rec.get("design"):
             return {"ok": False, "errors": [f"{name} wasn't fully created by this designer, so it can't be edited here."]}
-        pv = designer.build_preview({**rec["design"], "name": name}, {**await self._designer_ctx(), "unps": []})
+        ctx = {**await self._designer_ctx(), "unps": []}
+        pv = designer.build_preview({**rec["design"], "name": name}, ctx)
         rules: list[dict] = []
+        dr = None
         if rec.get("list"):
-            live, _, _, _ = await self._designer_live_list(rec["list"])
+            live, members, _, _ = await self._designer_live_list(rec["list"])
             rules = [{"name": p.get("name"), "precedence": p.get("precedence"), "text": designer.describe_policy(p)}
                      for p in sorted(live, key=lambda p: -(p.get("precedence") or 0))]
+            dr = self._designer_drift(name, rec, live, members, ctx)
         return {"ok": True, "name": name, "list": rec.get("list"), "design": rec["design"], "summary": pv["summary"],
-                "policies": rec.get("policies") or [], "rules": rules}
+                "policies": rec.get("policies") or [], "rules": rules, "drift": dr,
+                "drift_lines": designer.drift_lines(dr) if dr else []}
+
+    def _designer_drift(self, name: str, rec: dict, live: list[dict], members: list[str], ctx: dict) -> dict | None:
+        """How the UNP's list in Cirrus differs from what its stored design makes (built the way the list was:
+        with shared rules or without). None when the design can't be built (then nothing is claimed)."""
+        common = any(designer.is_common(m) for m in members)
+        pv = designer.build_preview({**rec["design"], "name": name, "common": common}, {**ctx, "unps": []})
+        if not pv["ok"]:
+            return None
+        return designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or [])
 
     async def async_designer_remove_rules(self, name: str, names: list[str], apply: bool = False) -> dict:
         """Take switch rules out of a UNP this designer made: its policy list is updated without them, then they're
@@ -1641,9 +1670,16 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             for m in obj.get("policies") or obj.get("policiesData") or []:
                 shared.add(m if isinstance(m, str) else (m or {}).get("name"))
         made_names = set(rec.get("policies") or []) | {n for n in members if n.startswith(name[: designer.POLICY_NAME_MAX - 4] + "-")}
-        pv = designer.build_rebuild(design, live, members, sorted(made_names), await self._designer_ctx(), rec["list"], shared, set(by_name))
+        ctx = await self._designer_ctx()
+        pv = designer.build_rebuild(design, live, members, sorted(made_names), ctx, rec["list"], shared, set(by_name))
+        # Changes made in Cirrus since the last designer run are replaced by a rebuild: say which, before confirm.
+        dr = self._designer_drift(name, rec, live, members, ctx)
+        pv["drift"] = dr
+        if dr and not dr["in_sync"]:
+            pv["warnings"] = [f"{name}'s rules were changed outside the designer; a rebuild replaces those changes:",
+                              *designer.drift_lines(dr), *(pv.get("warnings") or [])]
         if pv["ok"]:
-            await self._designer_add_resend(pv, name, rec["list"], pv["new_policies"])
+            await self._designer_add_resend(pv, name, rec["list"], pv.get("members") or pv["new_policies"])
         if not apply or not pv["ok"]:
             return pv
         clash = [n for n in pv["new_policies"] if n in by_name]

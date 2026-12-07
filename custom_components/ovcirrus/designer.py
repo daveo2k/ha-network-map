@@ -623,6 +623,8 @@ def build_preview(design: dict, ctx: dict) -> dict:
                                             ipaddress.IPv4Network(net) if net else None,
                                             f"rule {i}: keep {_svc_label(svc)} off local addresses",
                                             ("no-" + tail(proto)) if own else tail(proto, "lan"), inbound, group=pgroup if not net else None))
+                    if not net and not inbound:  # one rule for all local addresses: the same for every UNP
+                        policies[-1].update(band="local", ctail=tail(proto, "lan", own=""))
             pgroup_used = pgroup_used or bool(pgroup)
         for lbl, net in dests:
             for proto, rng in combos:
@@ -636,6 +638,15 @@ def build_preview(design: dict, ctx: dict) -> dict:
                 pgroup_used = pgroup_used or is_group
                 policies.append(_policy(name, len(policies) + 1, svc, proto, rng, action, None if is_group else net, why,
                                         tail(proto), inbound, group=pgroup if is_group else None))
+                # Rules that name no address of this UNP's own are the same for every UNP, so they can be shared.
+                if kind == "any" and svc["id"] == "any":  # a catch-all: stays last ("block everything") or stays own
+                    if action == "Drop":
+                        policies[-1].update(band="deny", ctail="deny-all")
+                elif not inbound and kind in ("any", "internet") and net is None:
+                    policies[-1].update(band="top" if kind == "any" else "inet",
+                                        ctail=tail(proto, "any" if kind == "any" else "inet", own=""))
+                elif not inbound and kind == "local" and is_group and action == "Drop":
+                    policies[-1].update(band="local", ctail=tail(proto, "lan", own=""))
 
     warnings.extend(_shadowed(rules, gw_ip, ha_ip, nets, iana, extra))
     ends_blocked = bool(rules) and _is_block_all(rules[-1])
@@ -648,6 +659,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
         # Like a firewall's implicit deny: switches allow unmatched traffic, so the deny has to be a real last rule.
         any_svc = {"id": "custom", "name": "deny all", "proto": "", "ports": ""}
         policies.append(_policy(name, len(policies) + 1, any_svc, None, None, "Drop", None, "block everything else (implicit deny)", "deny-all"))
+        policies[-1].update(band="deny", ctail="deny-all")
         summary.append(f"{len(rules) + 1}. Then block everything else (implicit deny)")
     elif not default_deny and not ends_blocked:
         notes.append("Anything not matched by a rule is allowed (the switches' default). Turn on 'Block everything else' for an allow-list.")
@@ -667,11 +679,28 @@ def build_preview(design: dict, ctx: dict) -> dict:
 
     # OmniSwitch applies the matching rule with the highest precedence, so number them counting down from the
     # first rule; every switch rule gets its own number (equal numbers leave the order to the switch).
-    total = len(policies)
+    # With shared rules (the default), rules that are the same for every UNP become 'Com-' rules in fixed
+    # precedence bands, reused when Cirrus already has them; this UNP's own rules sit between the bands.
+    use_common = design.get("common", True) is not False
+    if use_common and (not pgroup or ctx.get("policies") is None):
+        use_common = False
+        notes.append("Cirrus's IP groups or rules couldn't be read, so this UNP gets its own copy of every rule (no shared Com- rules).")
+    shared_out: dict = {"reused": [], "new": []}
+    if use_common:
+        sg_ports = {n: [m[0] for m in sg["members"]] for n, sg in sgs.items()}
+        policies = _share_commons(policies, ctx["policies"], name, errors, warnings, sg_ports, shared_out)
+        if shared_out["reused"] or shared_out["new"]:
+            notes.append("Shared rules: " + "; ".join(x for x in (
+                f"uses {', '.join(shared_out['reused'])} (already in Cirrus)" if shared_out["reused"] else "",
+                f"creates {', '.join(shared_out['new'])}" if shared_out["new"] else "") if x)
+                + ". Other UNPs reuse them; deleting this UNP leaves them in Cirrus.")
+    else:
+        total = len(policies)
+        for idx, p in enumerate(policies):
+            p["policy"]["precedence"] = (total - idx) * 10
     rule_prec: dict[str, list[int]] = {}  # design rule number ("deny" for the implicit deny) -> [highest, lowest]
-    for idx, p in enumerate(policies):
-        prec = (total - idx) * 10
-        p["policy"]["precedence"] = prec
+    for p in policies:
+        prec = p["policy"]["precedence"]
         m = re.match(r"rule (\d+)", p["why"])
         key = m.group(1) if m else "deny"
         lo_hi = rule_prec.setdefault(key, [prec, prec])
@@ -764,7 +793,11 @@ def build_preview(design: dict, ctx: dict) -> dict:
                          "purpose": f"Create the service group {g['name']} ({', '.join(s['name'] for s in g['services'])})", "body": g})
     pa = _policy_assignment(targets)
     for p in policies:
-        requests.append({"method": "POST", "path": f"{base}/unified-policies", "purpose": f"Switch rule: {p.pop('why')}",
+        why = p.pop("why")
+        if p.get("reuse"):
+            continue
+        shared_txt = f"shared rule {p['policy']['name']}, " if p.get("band") and use_common else ""
+        requests.append({"method": "POST", "path": f"{base}/unified-policies", "purpose": f"Switch rule: {shared_txt}{why}",
                          "body": {"policy": p["policy"]}})  # hand-built policies carry no assignment of their own
     if policies:
         requests.append({"method": "POST", "path": f"{base}/unified-policy-lists", "purpose": "Group the rules into one policy list",
@@ -793,8 +826,197 @@ def build_preview(design: dict, ctx: dict) -> dict:
         "rule_precedence": rule_prec,
         "ip_group": {"name": pgroup["name"], "create": pgroup_new} if pgroup_used else None,
         "service_groups": [{"name": n, "create": sgs[n]["new"], "ports": ports_text([m[0] for m in sgs[n]["members"]])} for n in sg_used],
+        "members": [p["policy"]["name"] for p in policies],
+        "policies": [p["policy"] for p in policies],  # every switch rule as the design makes it (reused shared ones too)
+        "shared": shared_out if use_common else None,
         "requests": requests if not errors else [],
     }
+
+
+# ---------------------------------------------------------------- shared ('Com-') rules
+# A Cirrus rule has one precedence in every list that uses it, so shared rules live in fixed bands that work
+# for every UNP: rules to anywhere on top, each UNP's own rules (exceptions to local addresses) below them, then
+# 'local addresses' drops, then internet allows (the lan drop of a pair must beat its inet allow), then deny-all.
+COM_PREFIX = "Com-"
+COM_BANDS = {"top": (990, 901), "local": (400, 301), "inet": (300, 201), "deny": (10, 1)}
+OWN_TOP, OWN_LOW = 890, 410  # this UNP's own rules, every 10
+
+
+def is_common(name: Any) -> bool:
+    return str(name or "").startswith(COM_PREFIX)
+
+
+def _pol_key(pol: dict) -> tuple:
+    """What a rule matches and does, for spotting the same rule under any name (as built or as read back)."""
+    cond = pol.get("condition") or {}
+    l3, l4 = cond.get("l3Ips") or {}, cond.get("l4Services") or {}
+    act = ((pol.get("action") or {}).get("qos") or {}).get("disposition")
+
+    def side(s: str) -> tuple:
+        g = _l3_group(l3, s)
+        if g:
+            return ("group", tuple(sorted(group_cidrs(g))) or g.get("name"))
+        return ("net", _cidr(l3.get(f"{s}IpAddress"), l3.get(f"{s}Mask")))
+    sg = l4.get("serviceGroup")
+    if isinstance(sg, dict) and (sg.get("name") or sg.get("id")):
+        svc: tuple = ("sg", sg.get("name") or sg.get("id"))
+    else:
+        svc = ((l4.get("protocol") or "").upper(), l4.get("dstPortRange") or "", l4.get("srcPortRange") or "")
+    return (act, side("dst"), side("src"), svc)
+
+
+def _overlap(a: dict, b: dict, sg_ports: dict) -> bool:
+    """Whether some packet could match both rules (destination and service; erring towards yes)."""
+    def nets(pol: dict) -> list | None:
+        l3 = (pol.get("condition") or {}).get("l3Ips") or {}
+        g = _l3_group(l3, "dst")
+        if g:
+            return [ipaddress.ip_network(c) for c in group_cidrs(g)] or None
+        c = _cidr(l3.get("dstIpAddress"), l3.get("dstMask"))
+        return [ipaddress.ip_network(c, strict=False)] if c else None
+
+    def svcs(pol: dict) -> list | None:
+        l4 = (pol.get("condition") or {}).get("l4Services") or {}
+        sg = l4.get("serviceGroup")
+        if isinstance(sg, dict) and (sg.get("name") or sg.get("id")):
+            keys = sg_members(sg) or sg_ports.get(sg.get("name")) or []
+            return [(p, "dst", x, y) for p, x, y in keys] or None
+        proto = (l4.get("protocol") or "").upper()
+        if not proto:
+            return None
+        if proto == "ICMP":
+            return [("ICMP", None, 0, 0)]
+        side = "src" if l4.get("srcPortRange") else "dst" if l4.get("dstPortRange") else None
+        if not side:
+            return [(proto, None, 0, 65535)]
+        x, _, y = str(l4[f"{side}PortRange"]).partition(":")
+        return [(proto, side, int(x), int(y or x))]
+
+    na, nb = nets(a), nets(b)
+    if na is not None and nb is not None and not any(x.overlaps(y) for x in na for y in nb):
+        return False
+    sa, sb = svcs(a), svcs(b)
+    if sa is None or sb is None:
+        return True
+    for pa, sda, a1, a2 in sa:
+        for pb, sdb, b1, b2 in sb:
+            if pa != pb:
+                continue
+            if pa == "ICMP" or sda is None or sdb is None:
+                return True
+            if sda == sdb and a1 <= b2 and b1 <= a2:
+                return True
+    return False
+
+
+def _share_commons(policies: list[dict], live: list[dict], unp: str, errors: list, warnings: list,
+                   sg_ports: dict, shared_out: dict) -> list[dict]:
+    """Turn the rules marked with a band into shared Com- rules (reusing one Cirrus already has that does the same),
+    number this UNP's own rules between the bands, and warn where that changes which rule wins."""
+    live_com = [p for p in live if is_common(p.get("name"))]
+    by_key: dict = {}
+    for lp in live_com:
+        by_key.setdefault(_pol_key(lp), lp)
+    taken = {str(p.get("name") or "").lower() for p in live}
+    used = {lp.get("precedence") for lp in live_com}
+    design_order: list[dict] = []
+    seen: set = set()
+    for p in policies:
+        band = p.get("band")
+        if not band:
+            design_order.append(p)
+            continue
+        k = _pol_key(p["policy"])
+        if k in seen:  # the same shared rule twice in one design: once is enough
+            continue
+        seen.add(k)
+        hi, lo = COM_BANDS[band]
+        lp = by_key.get(k)
+        if lp and lo <= (lp.get("precedence") or 0) <= hi:
+            p["policy"]["name"], p["policy"]["precedence"], p["reuse"] = lp["name"], lp["precedence"], True
+            shared_out["reused"].append(lp["name"])
+        else:
+            base = (COM_PREFIX + p["ctail"])[:POLICY_NAME_MAX].rstrip("-")
+            nm, j = base, 2
+            while nm.lower() in taken:
+                suf = f"-{j}"
+                nm, j = base[: POLICY_NAME_MAX - len(suf)].rstrip("-") + suf, j + 1
+            prec = next((x for x in range(hi, lo - 1, -1) if x not in used), None)
+            if prec is None:
+                errors.append(f"No free precedence left for shared rules between {lo} and {hi}; delete unused Com- rules first.")
+                continue
+            taken.add(nm.lower())
+            used.add(prec)
+            p["policy"]["name"], p["policy"]["precedence"] = nm, prec
+            shared_out["new"].append(nm)
+        design_order.append(p)
+    own = [p for p in design_order if not p.get("band")]
+    if len(own) > (OWN_TOP - OWN_LOW) // 10 + 1:
+        errors.append(f"{len(own)} rules of this UNP's own; at most {(OWN_TOP - OWN_LOW) // 10 + 1} fit between the shared rules.")
+    for k, p in enumerate(own):
+        p["policy"]["precedence"] = OWN_TOP - 10 * k
+        p["policy"]["name"] = _policy_name(unp, k + 1, p["tail"])
+    # The bands can put a rule ahead of one the design listed first: say so where both could match a packet
+    # and they disagree, since that packet's fate changes.
+    told: set = set()
+    for i, a in enumerate(design_order):
+        for b in design_order[i + 1:]:
+            pa, pb = a["policy"], b["policy"]
+            if (pb["precedence"] > pa["precedence"] and pa["action"]["qos"]["disposition"] != pb["action"]["qos"]["disposition"]
+                    and (a["why"], b["why"]) not in told and _overlap(pa, pb, sg_ports)):
+                told.add((a["why"], b["why"]))
+                warnings.append(f"With shared rules, '{b['why']}' ({pb['name']}) now comes before '{a['why']}' ({pa['name']}): "
+                                "traffic matching both gets the first one's answer.")
+    return sorted(design_order, key=lambda p: -p["policy"]["precedence"])
+
+
+def _base_name(name: Any, unp: str) -> str:
+    """A rule's name without its rebuild tag ('Pi-Test-r05-x' -> 'Pi-Test-05-x'); shared names as they are."""
+    name = str(name or "")
+    return name if is_common(name) else _retag(name, unp, "")
+
+
+def drift(unp: str, expected: list[dict], live: list[dict], removed: Any = ()) -> dict:
+    """What differs between the rules a stored design makes and the rules Cirrus has in the list now, by what
+    each rule does (names and rebuild tags aside): changed, added by hand, missing, or in another order.
+    removed: rule names taken out with 'remove' (the design still lists them)."""
+    rm = {_base_name(n, unp) for n in removed or ()}
+    exp = [p for p in expected if _base_name(p.get("name"), unp) not in rm]
+    ek = {_pol_key(p) for p in exp}
+    lk = {_pol_key(p) for p in live}
+    exp_left = {_base_name(p.get("name"), unp): p for p in exp if _pol_key(p) not in lk}
+    out: dict = {"changed": [], "added": [], "missing": [], "order": False}
+    for lp in sorted(live, key=lambda p: -(p.get("precedence") or 0)):
+        if _pol_key(lp) in ek:
+            continue
+        e = exp_left.pop(_base_name(lp.get("name"), unp), None)
+        if e:
+            out["changed"].append({"name": lp.get("name"), "now": describe_policy(lp), "design": describe_policy(e)})
+        else:
+            out["added"].append({"name": lp.get("name"), "text": describe_policy(lp)})
+    out["missing"] = [{"name": p.get("name"), "text": describe_policy(p)} for p in exp_left.values()]
+    both = ek & lk
+
+    def seq(rules: list[dict]) -> list:
+        s: list = []
+        for p in sorted(rules, key=lambda p: -(p.get("precedence") or 0)):
+            k = _pol_key(p)
+            if k in both and k not in s:
+                s.append(k)
+        return s
+    out["order"] = seq(exp) != seq(live)
+    out["in_sync"] = not (out["changed"] or out["added"] or out["missing"] or out["order"])
+    return out
+
+
+def drift_lines(dr: dict) -> list[str]:
+    """drift() as short lines for the panel."""
+    lines = [f"Changed in Cirrus: {c['name']} now '{c['now']}' (the design makes '{c['design']}')." for c in dr.get("changed") or []]
+    lines += [f"Added in Cirrus, not in the design: {a['name']} ('{a['text']}')." for a in dr.get("added") or []]
+    lines += [f"In the design but not in Cirrus: {m['name']} ('{m['text']}')." for m in dr.get("missing") or []]
+    if dr.get("order"):
+        lines.append("The rules' order (precedence) in Cirrus differs from the design.")
+    return lines
 
 
 def _is_catch_all_drop(pol: dict) -> bool:
@@ -892,7 +1114,7 @@ def build_rebuild(design: dict, live: list[dict], list_members: list[str], made:
     # so the new rules can be created before the old ones are deleted.
     busy = set(taken or ()) | set(list_members)
     names = [((q.get("body") or {}).get("policy") or {}).get("name") for q in keep]
-    names = [n for n in names if n]
+    names = [n for n in names if n and not is_common(n)]  # shared rules keep their names
     # Alternate with the list's current style first ('' <-> 'r'), as before; then any free letter.
     now_r = any(re.match(rf"^{re.escape(unp[:POLICY_NAME_MAX - 4])}-r\d{{2}}", m) for m in list_members)
     order = ("", "s", "t", "u", "v", "w") if now_r else ("r", "s", "t", "u", "v", "w")
@@ -905,30 +1127,35 @@ def build_rebuild(design: dict, live: list[dict], list_members: list[str], made:
         pol = (q.get("body") or {}).get("policy")
         if pol:
             old = pol["name"]
-            pol["name"] = _retag(old, unp, tag)
-            q["purpose"] = q["purpose"].replace(old, pol["name"])
+            if not is_common(old):
+                pol["name"] = _retag(old, unp, tag)
+                q["purpose"] = q["purpose"].replace(old, pol["name"])
             out["new_policies"].append(pol["name"])
+    # The list: every rule of the new design, shared ones Cirrus already has included (they aren't created).
+    members = [m if is_common(m) else _retag(m, unp, tag) for m in pv.get("members") or out["new_policies"]]
+    out["members"] = members
+    out["shared"] = pv.get("shared")
     org = ctx.get("org_id") or "{orgId}"
     base = f"/ov/v1/organizations/{org}/network-configuration"
     keep.append({"method": "PUT", "path": f"{base}/unified-policy-lists",
-                 "purpose": f"Point {list_name_} at the {len(out['new_policies'])} new rules (replacing {len(list_members)})",
-                 "body": {"policyList": {"name": list_name_, "policies": out["new_policies"]}, "assignments": _preview_assignments(pv)}})
+                 "purpose": f"Point {list_name_} at the {len(members)} new rules (replacing {len(list_members)})",
+                 "body": {"policyList": {"name": list_name_, "policies": members}, "assignments": _preview_assignments(pv)}})
     shared = shared or set()
     made_set = set(made)
     by = {p.get("name"): p for p in live}
-    foreign = [n for n in list_members if n not in made_set]
+    foreign = [n for n in list_members if n not in made_set and not is_common(n)]
     if foreign:
         out["warnings"].append(f"Not made by the designer, so taken out of {list_name_} but not deleted: {', '.join(foreign)}.")
-    old = [n for n in list_members if n in made_set and n not in shared]
+    old = [n for n in list_members if n in made_set and n not in shared and not is_common(n)]
     ids = [(by.get(n) or {}).get("id") for n in old]
     ids = [int(i) if str(i).isdigit() else i for i in ids if i is not None]
     if ids:
         keep.append({"method": "DELETE", "path": f"{base}/unified-policies",
                      "purpose": f"Delete the {len(ids)} old switch rule{'s' if len(ids) > 1 else ''}", "body": {"ids": ids}})
     out["requests"] = keep
-    out["policy_count"] = len(out["new_policies"])
+    out["policy_count"] = len(members)
     out["notes"] = [n for n in out["notes"] or [] if not n.startswith("Changes reach")] + [
-        f"{len(list_members)} switch rules now; {len(out['new_policies'])} after the rebuild. The UNP and its VLAN don't change.",
+        f"{len(list_members)} switch rules now; {len(members)} after the rebuild. The UNP and its VLAN don't change.",
         "Changes reach the switches at their next rediscovery, which can take up to an hour."]
     return out
 
@@ -959,10 +1186,12 @@ def build_remove(live: list[dict], list_members: list[str], names: list[str], li
         if p and _is_catch_all_drop(p):
             out["warnings"].append(f"{n} blocks everything no other rule allows. Without it the UNP allows all other traffic.")
     shared = shared or set()
-    out["kept"] = [n for n in names if n in shared]
-    out["removed"] = [n for n in names if n not in shared]
-    if out["kept"]:
-        out["notes"].append(f"Another policy list also uses {', '.join(out['kept'])}, so it's taken out of {list_name_} but not deleted.")
+    out["kept"] = [n for n in names if n in shared or is_common(n)]
+    out["removed"] = [n for n in names if n not in out["kept"]]
+    if [n for n in out["kept"] if n in shared]:
+        out["notes"].append(f"Another policy list also uses {', '.join(n for n in out['kept'] if n in shared)}, so it's taken out of {list_name_} but not deleted.")
+    if [n for n in out["kept"] if is_common(n) and n not in shared]:
+        out["notes"].append(f"{', '.join(n for n in out['kept'] if is_common(n) and n not in shared)}: shared rule, so it's taken out of {list_name_} but left in Cirrus for other UNPs.")
     base = f"/ov/v1/organizations/{org}/network-configuration"
     out["requests"].append({"method": "PUT", "path": f"{base}/unified-policy-lists",
                             "purpose": f"Take {len(names)} rule{'s' if len(names) > 1 else ''} out of the policy list {list_name_}",
@@ -994,17 +1223,24 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
         out["errors"].append(f"Couldn't read {list_name_}'s current rules from Cirrus, so there's nowhere safe to put new ones.")
         return out
     sub = {**ctx, "unps": [u for u in ctx.get("unps") or [] if u.lower() != unp.lower()]}
-    pv = build_preview({**design, "rules": new_rules, "default_deny": False}, sub)
+    # A list built with shared rules gets its new rules the same way; an older list keeps its own numbering.
+    use_common = any(is_common(m) for m in list_members)
+    pv = build_preview({**design, "rules": new_rules, "default_deny": False, "common": use_common}, sub)
     out["errors"] = pv["errors"]
-    out["warnings"] = [w for w in pv["warnings"] if w.startswith("Rule ")]
-    out["notes"] = [n for n in pv["notes"] if n.startswith("Rule ") or "service port" in n or "IP group" in n or "service group" in n]
+    out["warnings"] = [w for w in pv["warnings"] if w.startswith(("Rule ", "With shared rules"))]
+    out["notes"] = [n for n in pv["notes"] if n.startswith(("Rule ", "Shared rules", "Cirrus's IP groups")) or "service port" in n
+                    or "IP group" in n or "service group" in n]
     out["ip_group"] = pv.get("ip_group")
     out["service_groups"] = pv.get("service_groups")
+    if use_common and pv.get("shared") is None and not out["errors"]:
+        out["errors"].append(f"{list_name_} uses shared rules, but Cirrus's rules couldn't be read to place new ones; try again shortly.")
     if out["errors"]:
         return out
     groups = [q for q in pv["requests"] if q["path"].endswith("/ip-groups")]
     ports = [q for q in pv["requests"] if q["path"].endswith(("/service-ports", "/policy-services", "/service-groups"))]
     pols = [q for q in pv["requests"] if q["path"].endswith("/unified-policies")]
+    if use_common:
+        return _append_shared(out, pv, groups, ports, pols, live, list_members, unp, design, ctx, list_name_)
 
     # Where they go: below every existing rule, above a final catch-all drop (if the list ends with one).
     ordered = sorted(live, key=lambda p: p.get("precedence") or 0, reverse=True)
@@ -1060,6 +1296,69 @@ def build_append(design: dict, new_rules: list[dict], live: list[dict], ctx: dic
     return out
 
 
+def _append_shared(out: dict, pv: dict, groups: list, ports: list, pols: list, live: list[dict], list_members: list[str],
+                   unp: str, design: dict, ctx: dict, list_name_: str) -> dict:
+    """build_append for a list with shared rules: shared rules join in their bands (made only if Cirrus lacks
+    them), this UNP's new rules go below its existing own rules, above the shared 'local addresses' drops."""
+    own_q = [q for q in pols if not is_common(q["body"]["policy"]["name"])]
+    live_own = [p for p in live if not is_common(p.get("name"))]
+    lowest = min((p.get("precedence") or 0 for p in live_own), default=OWN_TOP + 10)
+    room = lowest - OWN_LOW
+    step = 10 if room // 10 >= len(own_q) else 1
+    free = list(range(lowest - step, OWN_LOW - 1, -step))
+    if len(own_q) > len(free):
+        out["errors"].append(f"{len(own_q)} new rules but only {len(free)} free precedence numbers below {lowest}; rebuild the UNP instead.")
+        return out
+    base = unp[: POLICY_NAME_MAX - 3]
+    used = [int(m.group(1)) for p in live if (m := re.match(rf"^{re.escape(base)}-(\d\d)(?:-|$)", p.get("name") or ""))]
+    start = (max(used) if used else len(live_own)) + 1
+    if start + len(own_q) - 1 > 99:
+        out["errors"].append("The rule numbers would pass 99; rebuild the UNP instead.")
+        return out
+    taken = {p.get("name") for p in live}
+    new_own = []
+    for k, q in enumerate(own_q):
+        pol = q["body"]["policy"]
+        old = pol["name"]
+        new = f"{base}-{start + k:02d}" + old[len(f"{base}-{k + 1:02d}"):]
+        if new in taken:
+            out["errors"].append(f"{new} already exists in the list.")
+        pol["name"], pol["precedence"] = new, free[k]
+        new_own.append(new)
+        q["purpose"] = re.sub(r"^Switch rule: ", f"Switch rule {new} (precedence {free[k]}): ", q["purpose"])
+    if out["errors"]:
+        return out
+    joins = [m for m in pv.get("members") or [] if is_common(m) and m not in list_members]
+    offset = len(design.get("rules") or [])
+    out["summary"] = [re.sub(r"^(\d+)\.", lambda m: f"{int(m.group(1)) + offset}.", s) for s in pv["summary"]]
+    if own_q:
+        out["notes"].append(f"This UNP's new rules go below its own existing rules: precedence {free[len(own_q) - 1]}–{free[0]}. "
+                            "Existing rules are not changed.")
+    if joins:
+        out["notes"].append(f"Shared rules join the list in their fixed places: {', '.join(joins)}.")
+    out["notes"].append("Changes reach the switches at their next rediscovery, which can take up to an hour.")
+    org = ctx.get("org_id") or "{orgId}"
+    added = [*new_own, *joins]
+    if not added:
+        out["errors"].append(f"{list_name_} already has all of these rules.")
+        return out
+    members = [*list_members, *added]
+    out["requests"] = [*groups, *ports, *pols, {
+        "method": "PUT", "path": f"/ov/v1/organizations/{org}/network-configuration/unified-policy-lists",
+        "purpose": f"Add the {len(added)} new rule{'s' if len(added) > 1 else ''} to the policy list {list_name_}",
+        "body": {"policyList": {"name": list_name_, "policies": members}, "assignments": _preview_assignments(pv)}}]
+    rp: dict[str, list[int]] = {}
+    for q in pols:
+        m = re.search(r"rule (\d+)", q["purpose"])
+        prec = q["body"]["policy"]["precedence"]
+        if m:
+            lo_hi = rp.setdefault(str(int(m.group(1)) + offset), [prec, prec])
+            lo_hi[0], lo_hi[1] = max(lo_hi[0], prec), min(lo_hi[1], prec)
+    out.update(ok=True, policy_count=len(pols), new_policies=[q["body"]["policy"]["name"] for q in pols], list=list_name_,
+               members=members, shared=pv.get("shared"), rule_precedence=rp)
+    return out
+
+
 def request_kind(q: dict) -> str:
     """Which record a designer request adds to: groups (IP groups), policy_services, service_groups, ports,
     policies, list, arp; 'change' for updates and deletes."""
@@ -1082,7 +1381,8 @@ def track_done(done: dict, q: dict, made: dict | None = None) -> None:
     elif kind == "list":
         done["list"] = (made or {}).get("list") or body["policyList"].get("name")
     elif kind == "policies":
-        done.setdefault("policies", []).append(body["policy"]["name"])
+        # Shared rules are noted apart: deleting this UNP (or rebuilding it) must leave them for the others.
+        done.setdefault("commons" if is_common(body["policy"]["name"]) else "policies", []).append(body["policy"]["name"])
     elif kind != "change":
         done.setdefault(kind, []).append(body.get("name"))
 
@@ -1091,7 +1391,8 @@ def keep_record(done: dict, rec: dict | None = None) -> dict:
     """What a run created -> the UNP's record. IP groups, policy services and service groups go under keys that
     deleting the UNP leaves alone (like service ports they may be shared); only an undo deletes them."""
     rec = dict(rec or {})
-    keys = {"groups": "ip_groups", "policy_services": "policy_services_made", "service_groups": "service_groups_made"}
+    keys = {"groups": "ip_groups", "policy_services": "policy_services_made", "service_groups": "service_groups_made",
+            "commons": "commons_made"}
     for k, v in done.items():
         if k in keys or k in ("ports", "policies"):
             key = keys.get(k, k)
@@ -1114,7 +1415,8 @@ def created_names(preview: dict) -> dict:
         elif "policyList" in b:
             out["list"] = b["policyList"].get("name")
         elif "policy" in b:
-            out["policies"].append(b["policy"].get("name"))
+            if not is_common(b["policy"].get("name")):  # shared rules are never this UNP's to delete
+                out["policies"].append(b["policy"].get("name"))
         elif q["path"].endswith("/service-ports"):
             out["ports"].append(b.get("name"))
     return out
@@ -1234,7 +1536,7 @@ def _policy(unp: str, n: int, svc: dict, proto: str | None, rng: tuple[int, int]
                             "logMatches": "NO", "save": "YES", "sendTrap": "IGNORE", "defaultList": "NO"},
         "validityPeriod": {"type": "ALL_THE_TIME"},
     }
-    return {"policy": pol, "why": why, "svc_name": svc["name"] if svc["name"] else f"{proto or ''} port".strip()}
+    return {"policy": pol, "why": why, "tail": tail, "svc_name": svc["name"] if svc["name"] else f"{proto or ''} port".strip()}
 
 
 def _assignment(targets: list[dict], vlan: int | None) -> dict:

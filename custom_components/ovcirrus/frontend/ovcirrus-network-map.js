@@ -2994,7 +2994,8 @@ class OvCirrusNetworkMap extends HTMLElement {
           <div class="muted">Change, add, remove or reorder rules below. Create rebuilds the list: the new switch rules are made first, the list switches to them in one update, then the old ones are deleted. The UNP and its VLAN stay as they are.</div></div>` : d.append ? `<div class="destargets"><div class="sublabel">Adding rules to <b>${esc(d.append.name)}</b> <span class="muted">(policy list ${esc(d.append.list || "")}; its rules stay as they are)</span>
           <button type="button" class="act ghost" data-desappendcancel>Back to a new UNP</button></div>
           ${d.append.rules?.length
-            ? `<div class="sublabel">Switch rules in Cirrus now <span class="muted">(highest precedence first; tick any to remove)</span></div>
+            ? `${d.append.drift?.length ? `<div class="regmsgs warn"><b>Changed in Cirrus since the designer last ran</b> <span class="muted">(a rebuild would replace these)</span><ul>${d.append.drift.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+          <div class="sublabel">Switch rules in Cirrus now <span class="muted">(highest precedence first; tick any to remove)</span></div>
           <div class="dessum">${d.append.rules.map((r) => `<label class="check"><input type="checkbox" data-desrm="${esc(r.name)}" ${(d.append.rm || []).includes(r.name) ? "checked" : ""} ${d.applying ? "disabled" : ""}> <span class="mono">${esc(r.name)}</span> <span class="muted">· ${esc(String(r.precedence ?? "?"))} · ${esc(r.text)}</span></label>`).join("")}</div>
           <div class="row"><button type="button" class="act ghost" data-desrmgo ${!(d.append.rm || []).length || d.applying ? "disabled" : ""} title="Take the ticked rules out of the policy list and delete them from Cirrus. You see exactly what will be sent and confirm first.">${d.applying === "rm" ? "Removing in Cirrus…" : `Remove ticked from Cirrus (${(d.append.rm || []).length})`}</button></div>`
             : `<div class="dessum">${(d.append.summary || []).map((x) => `<div class="muted">${esc(x)}</div>`).join("")}</div>`}
@@ -3030,7 +3031,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       }
       d.saved = d.saved || JSON.parse(JSON.stringify(d.form));
       d.rebuild = null;
-      d.append = { name, list: res.list, summary: res.summary, rules: res.rules || [], rm: [] };
+      d.append = { name, list: res.list, summary: res.summary, rules: res.rules || [], drift: res.drift_lines || [], rm: [] };
       d.form = { ...d.form, name, rules: [], template: "", service_groups: JSON.parse(JSON.stringify(res.design?.service_groups || [])) };
       d.preview = d.applyRes = d.numbers = d.rmRes = null;
       d.err = null;
@@ -3075,7 +3076,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     }
     try {
       const res = await this._hass.callWS({ type: "ovcirrus/unp_design_load", entry_id: site.entry_id, name: ap.name });
-      if (res.ok) Object.assign(ap, { summary: res.summary, rules: res.rules || [], rm: [] });
+      if (res.ok) Object.assign(ap, { summary: res.summary, rules: res.rules || [], drift: res.drift_lines || [], rm: [] });
     } catch (err) {
       /* keep the old view */
     }
