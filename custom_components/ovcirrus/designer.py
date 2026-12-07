@@ -865,7 +865,31 @@ def _pol_key(pol: dict) -> tuple:
         svc: tuple = ("sg", sg.get("name") or sg.get("id"))
     else:
         svc = ((l4.get("protocol") or "").upper(), l4.get("dstPortRange") or "", l4.get("srcPortRange") or "")
-    return (act, side("dst"), side("src"), svc)
+    return (act, side("dst"), side("src"), svc, _when(pol))
+
+
+def _when(pol: dict) -> tuple:
+    """When a rule applies: its schedule and whether it's switched on. The designer always makes ('ALL_THE_TIME',
+    on); a rule given a schedule or switched off in Cirrus differs from the design even if it matches the same traffic."""
+    vp = pol.get("validityPeriod") or {}
+    kind = str(vp.get("type") or "ALL_THE_TIME").upper()
+    detail: tuple = ()
+    if kind != "ALL_THE_TIME":  # the days, months and hours a custom schedule names
+        detail = tuple(sorted((k, repr(v)) for k, v in vp.items() if k not in ("id", "name", "type") and v
+                              and not (isinstance(v, list) and not any(x is not None for x in v))))
+    on = str((pol.get("advancedOptions") or {}).get("enabled") or "YES").upper() != "NO"
+    return (kind, detail, on)
+
+
+def _when_text(pol: dict) -> str:
+    """' (weekdays only)', ' (switched off)' or '' for a rule that always applies, for describe_policy()."""
+    kind, detail, on = _when(pol)
+    bits = []
+    if kind != "ALL_THE_TIME":
+        bits.append(kind.lower().replace("_", " ") + (" only" if not detail else ", a custom schedule"))
+    if not on:
+        bits.append("switched off")
+    return f" ({'; '.join(bits)})" if bits else ""
 
 
 def _overlap(a: dict, b: dict, sg_ports: dict) -> bool:
@@ -1030,14 +1054,27 @@ def _drift_items(dr: dict) -> frozenset:
                      + ([("order",)] if dr.get("order") else []))
 
 
+def _unsayable(pol: dict) -> str | None:
+    """Why no design rule can make this live switch rule, or None when one might."""
+    l3 = (pol.get("condition") or {}).get("l3Ips") or {}
+    if _l3_group(l3, "src") or _cidr(l3.get("srcIpAddress"), l3.get("srcMask")):
+        return "the design can't match a source address"
+    kind, _, on = _when(pol)
+    if kind != "ALL_THE_TIME":
+        return "the design can't give a rule a schedule"
+    if not on:
+        return "the design can't keep a rule that's switched off"
+    return None
+
+
 def rules_from_policy(pol: dict, ctx: dict, name: str = "") -> list[dict]:
     """Design rules that could make this live switch rule, likeliest first; [] when no design rule can (a source
     address, a protocol with no port). Only a guess: adopt() keeps one only if the rebuilt design matches Cirrus."""
     cond = pol.get("condition") or {}
     l3, l4 = cond.get("l3Ips") or {}, {k: v for k, v in (cond.get("l4Services") or {}).items() if v}
-    if _l3_group(l3, "src") or _cidr(l3.get("srcIpAddress"), l3.get("srcMask")):
+    if _unsayable(pol):
         return []
-    action = "allow" if ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "ACCEPT" else "block"
+    action ="allow" if ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "ACCEPT" else "block"
     proto = str(l4.get("protocol") or "").upper()
     sg = l4.get("serviceGroup")
     services: list[tuple[str, dict | None, bool]] = []  # (service id, custom, inbound)
@@ -1129,8 +1166,13 @@ def adopt(design: dict, live: list[dict], build: Any, drift_of: Any, ctx: dict) 
     for c in list(dr.get("changed") or []):
         if ("changed", c["now"], c["design"]) not in have:
             continue
+        why = _unsayable(by_name.get(c["name"]) or {})
         if is_common(c["name"]):
-            left.append(f"{c['name']} ('{c['now']}') is a shared rule other UNPs use; change it in the designer instead.")
+            left.append(f"{c['name']} ('{c['now']}') is a shared rule other UNPs can use"
+                        + (f", and {why}" if why else "") + "; change it back in Cirrus or in the designer.")
+            continue
+        if why:
+            left.append(f"{c['name']} ('{c['now']}'): {why}; change it back in Cirrus or in the designer.")
             continue
         exp = next((p for p in pv.get("policies") or [] if describe_policy(p) == c["design"]), None)
         i = rule_of(exp.get("name")) if exp else None
@@ -1166,7 +1208,8 @@ def adopt(design: dict, live: list[dict], build: Any, drift_of: Any, ctx: dict) 
         cands = [(with_rules([*rules[:k], r, *rules[k:]]), f"New rule {k + 1}: {a['text']} (added in Cirrus as {a['name']}).")
                  for r in rules_from_policy(lp, ctx) for k in range(len(rules), -1, -1)]
         if not try_designs(cands):
-            left.append(f"{a['name']} ('{a['text']}') was added in Cirrus, but no design rule makes it in that place.")
+            why = _unsayable(lp)
+            left.append(f"{a['name']} ('{a['text']}') was added in Cirrus, but " + (why or "no design rule makes it in that place") + ".")
     if dr.get("order"):
         left.append("The rules' order in Cirrus differs from the design; reorder them in the designer.")
     return {"ok": True, "errors": [], "adopted": adopted, "left": left, "design": cur, "drift": dr,
@@ -1233,7 +1276,7 @@ def describe_policy(pol: dict) -> str:
         svc = proto or "everything"
     dst = _l3_side(l3, "dst") or "anywhere"
     src = _l3_side(l3, "src")
-    return f"{act} {svc} to {dst}" + (f" from {src}" if src else "")
+    return f"{act} {svc} to {dst}" + (f" from {src}" if src else "") + _when_text(pol)
 
 
 def _retag(name: str, unp: str, tag: str) -> str:
