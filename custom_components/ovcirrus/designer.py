@@ -962,7 +962,7 @@ def field_diff(design: dict, now: dict, skip: tuple = ("name",), rule: bool = Tr
     def show(v: Any, other: Any) -> str:  # a flag left out is off
         return "off" if v is None and isinstance(other, bool) else "on" if v is True else _val(v)
     return [f"{_label(k)}: {show(a.get(k), b.get(k))} → {show(b.get(k), a.get(k))}" for k in sorted(set(a) | set(b))
-            if k not in skip and a.get(k) != b.get(k)]
+            if not any(k == x or k.startswith(x + ".") for x in skip) and a.get(k) != b.get(k)]
 
 
 # What a design rule can say about a switch rule; anything else set in Cirrus can't be pulled back into a design.
