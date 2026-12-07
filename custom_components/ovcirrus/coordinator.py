@@ -1511,6 +1511,31 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             return None
         return designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or [])
 
+    async def async_designer_adopt(self, name: str, apply: bool = False) -> dict:
+        """Pull simple edits made in Cirrus back into a designed UNP's stored design, so a rebuild keeps them.
+        Without apply it only previews. Nothing is sent to Cirrus either way; only the stored design changes."""
+        rec = self.store.designed_unps.get(name)
+        if not rec or rec.get("partial") or not rec.get("design") or not rec.get("list"):
+            return {"ok": False, "errors": [f"{name} wasn't fully created by this designer (with a policy list), so there's no design to update."],
+                    "adopted": [], "left": []}
+        live, members, row, _ = await self._designer_live_list(rec["list"])
+        if row is None:
+            return {"ok": False, "errors": [f"The policy list {rec['list']} isn't in Cirrus any more."], "adopted": [], "left": []}
+        ctx = {**await self._designer_ctx(), "unps": []}
+        common = any(designer.is_common(m) for m in members)
+        res = designer.adopt(
+            rec["design"], live,
+            lambda d: designer.build_preview({**d, "name": name, "common": common}, ctx),
+            lambda pv: designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or []),
+            ctx)
+        res["drift_lines"] = designer.drift_lines(res.pop("drift", None) or {})
+        if apply and res["ok"] and res["adopted"]:
+            self.store.designed_unps[name] = {**rec, "design": {k: v for k, v in res["design"].items() if k not in ("name", "common")},
+                                              "adopted": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            await self.store.async_save()
+            res["saved"] = True
+        return res
+
     async def async_designer_remove_rules(self, name: str, names: list[str], apply: bool = False) -> dict:
         """Take switch rules out of a UNP this designer made: its policy list is updated without them, then they're
         deleted (unless another list uses one). Without apply it only previews. If the list update is refused,

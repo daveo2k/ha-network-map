@@ -143,6 +143,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     websocket_api.async_register_command(hass, ws_unp_design_append)
     websocket_api.async_register_command(hass, ws_unp_design_remove)
     websocket_api.async_register_command(hass, ws_unp_design_rebuild)
+    websocket_api.async_register_command(hass, ws_unp_design_adopt)
     websocket_api.async_register_command(hass, ws_unp_policy_inspect)
     websocket_api.async_register_command(hass, ws_policy_audit)
     websocket_api.async_register_command(hass, ws_cirrus_get)
@@ -1023,6 +1024,28 @@ async def ws_unp_design_rebuild(hass: HomeAssistant, connection: websocket_api.A
         connection.send_result(msg["id"], await coordinator.async_designer_rebuild(
             msg["name"], msg.get("rules"), msg.get("default_deny"), apply="confirm" in msg,
             service_groups=msg.get("service_groups")))
+    except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
+        connection.send_error(msg["id"], "cirrus_error", str(err))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "ovcirrus/unp_design_adopt", vol.Required("entry_id"): str, vol.Required("name"): str,
+     vol.Optional("confirm"): str}
+)
+@websocket_api.async_response
+async def ws_unp_design_adopt(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Preview pulling simple Cirrus edits back into a designed UNP's stored design; with `confirm` repeating its
+    name, save the updated design. Sends nothing to Cirrus."""
+    coordinator = _coordinator(hass, msg["entry_id"])
+    if not coordinator:
+        connection.send_error(msg["id"], "not_found", "Unknown entry")
+        return
+    if "confirm" in msg and msg["confirm"] != msg["name"]:
+        connection.send_error(msg["id"], "not_confirmed", "The confirmation doesn't match the UNP name")
+        return
+    try:
+        connection.send_result(msg["id"], await coordinator.async_designer_adopt(msg["name"], apply="confirm" in msg))
     except Exception as err:  # noqa: BLE001 - report the Cirrus error to the caller
         connection.send_error(msg["id"], "cirrus_error", str(err))
 

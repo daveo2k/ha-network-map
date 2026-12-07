@@ -2994,7 +2994,10 @@ class OvCirrusNetworkMap extends HTMLElement {
           <div class="muted">Change, add, remove or reorder rules below. Create rebuilds the list: the new switch rules are made first, the list switches to them in one update, then the old ones are deleted. The UNP and its VLAN stay as they are.</div></div>` : d.append ? `<div class="destargets"><div class="sublabel">Adding rules to <b>${esc(d.append.name)}</b> <span class="muted">(policy list ${esc(d.append.list || "")}; its rules stay as they are)</span>
           <button type="button" class="act ghost" data-desappendcancel>Back to a new UNP</button></div>
           ${d.append.rules?.length
-            ? `${d.append.drift?.length ? `<div class="regmsgs warn"><b>Changed in Cirrus since the designer last ran</b> <span class="muted">(a rebuild would replace these)</span><ul>${d.append.drift.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+            ? `${d.append.drift?.length ? `<div class="regmsgs warn"><b>Changed in Cirrus since the designer last ran</b> <span class="muted">(a rebuild would replace these)</span><ul>${d.append.drift.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+              <div class="row"><button type="button" class="act ghost" data-desadopt ${d.applying ? "disabled" : ""} title="Make the stored design match the simple changes made in Cirrus, so a rebuild keeps them. Sends nothing to Cirrus; you see the list and confirm first.">${d.applying === "adopt" ? "Updating the design…" : "Keep these in the design"}</button></div></div>` : ""}
+          ${d.adoptRes ? `<div class="regmsgs ${d.adoptRes.ok ? "" : "bad"}"><b>${d.adoptRes.saved ? `Design updated with ${d.adoptRes.adopted.length} change${d.adoptRes.adopted.length === 1 ? "" : "s"} from Cirrus.` : d.adoptRes.ok ? "Nothing simple enough to keep." : "Design not updated."}</b>
+            ${[...(d.adoptRes.errors || []), ...(d.adoptRes.adopted || []), ...(d.adoptRes.left || []).map((x) => `Left as is: ${x}`)].length ? `<ul>${[...(d.adoptRes.errors || []), ...(d.adoptRes.adopted || []), ...(d.adoptRes.left || []).map((x) => `Left as is: ${x}`)].map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}</div>` : ""}
           <div class="sublabel">Switch rules in Cirrus now <span class="muted">(highest precedence first; tick any to remove)</span></div>
           <div class="dessum">${d.append.rules.map((r) => `<label class="check"><input type="checkbox" data-desrm="${esc(r.name)}" ${(d.append.rm || []).includes(r.name) ? "checked" : ""} ${d.applying ? "disabled" : ""}> <span class="mono">${esc(r.name)}</span> <span class="muted">· ${esc(String(r.precedence ?? "?"))} · ${esc(r.text)}</span></label>`).join("")}</div>
           <div class="row"><button type="button" class="act ghost" data-desrmgo ${!(d.append.rm || []).length || d.applying ? "disabled" : ""} title="Take the ticked rules out of the policy list and delete them from Cirrus. You see exactly what will be sent and confirm first.">${d.applying === "rm" ? "Removing in Cirrus…" : `Remove ticked from Cirrus (${(d.append.rm || []).length})`}</button></div>`
@@ -3033,7 +3036,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       d.rebuild = null;
       d.append = { name, list: res.list, summary: res.summary, rules: res.rules || [], drift: res.drift_lines || [], rm: [] };
       d.form = { ...d.form, name, rules: [], template: "", service_groups: JSON.parse(JSON.stringify(res.design?.service_groups || [])) };
-      d.preview = d.applyRes = d.numbers = d.rmRes = null;
+      d.preview = d.applyRes = d.numbers = d.rmRes = d.adoptRes = null;
       d.err = null;
     } catch (err) {
       d.err = `Couldn't load ${name}: ${err?.message || err}`;
@@ -3045,7 +3048,37 @@ class OvCirrusNetworkMap extends HTMLElement {
     const d = this._des;
     if (!d) return;
     if (d.saved) d.form = d.saved;
-    d.saved = d.append = d.rebuild = d.preview = d.applyRes = d.numbers = d.rmRes = null;
+    d.saved = d.append = d.rebuild = d.preview = d.applyRes = d.numbers = d.rmRes = d.adoptRes = null;
+    this._render();
+  }
+
+  async _desAdopt() {
+    const d = this._des, site = this._sites?.[this._siteIdx], ap = d?.append;
+    if (!site || !ap) return;
+    const call = { type: "ovcirrus/unp_design_adopt", entry_id: site.entry_id, name: ap.name };
+    let pv;
+    try {
+      pv = await this._hass.callWS(call);
+    } catch (err) {
+      d.adoptRes = { ok: false, errors: [`${err?.message || err}`] };
+      return this._render();
+    }
+    if (!pv.ok || !pv.adopted?.length) {
+      d.adoptRes = pv;
+      return this._render();
+    }
+    const left = (pv.left || []).map((x) => `! Left as is: ${x}`).join("\n");
+    if (!window.confirm(`Update the design of "${ap.name}" to match Cirrus?\n\n${pv.adopted.map((x) => `• ${x}`).join("\n")}${left ? `\n\n${left}` : ""}\n\nNothing is sent to Cirrus.`)) return;
+    d.applying = "adopt";
+    this._render();
+    try {
+      d.adoptRes = await this._hass.callWS({ ...call, confirm: ap.name });
+      const res = await this._hass.callWS({ type: "ovcirrus/unp_design_load", entry_id: site.entry_id, name: ap.name });
+      if (res.ok) Object.assign(ap, { summary: res.summary, rules: res.rules || [], drift: res.drift_lines || [] });
+    } catch (err) {
+      d.adoptRes = { ok: false, errors: [`${err?.message || err}`] };
+    }
+    d.applying = false;
     this._render();
   }
 
@@ -3180,7 +3213,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       d.rebuild = { name, list: res.list, count: (res.rules || []).length };
       d.form = { ...d.form, name, template: "", rules: JSON.parse(JSON.stringify(res.design.rules || [])), default_deny: res.design.default_deny !== false,
                  service_groups: JSON.parse(JSON.stringify(res.design.service_groups || [])) };
-      d.preview = d.applyRes = d.numbers = d.rmRes = null;
+      d.preview = d.applyRes = d.numbers = d.rmRes = d.adoptRes = null;
       d.err = null;
       this._desNumber();
     } catch (err) {
@@ -3281,6 +3314,7 @@ class OvCirrusNetworkMap extends HTMLElement {
       this._render();
     }));
     root.querySelector("[data-desrmgo]")?.addEventListener("click", () => this._desRemoveRules());
+    root.querySelector("[data-desadopt]")?.addEventListener("click", () => this._desAdopt());
     root.querySelector("[data-des='name']")?.addEventListener("change", (ev) => {
       d.form.name = ev.target.value.trim();
       dirty();

@@ -699,9 +699,11 @@ def build_preview(design: dict, ctx: dict) -> dict:
         for idx, p in enumerate(policies):
             p["policy"]["precedence"] = (total - idx) * 10
     rule_prec: dict[str, list[int]] = {}  # design rule number ("deny" for the implicit deny) -> [highest, lowest]
+    policy_rules: list[int] = []  # per switch rule, the design rule (1-based) it comes from; 0 for the implicit deny
     for p in policies:
         prec = p["policy"]["precedence"]
         m = re.match(r"rule (\d+)", p["why"])
+        policy_rules.append(int(m.group(1)) if m else 0)
         key = m.group(1) if m else "deny"
         lo_hi = rule_prec.setdefault(key, [prec, prec])
         lo_hi[0], lo_hi[1] = max(lo_hi[0], prec), min(lo_hi[1], prec)
@@ -824,6 +826,7 @@ def build_preview(design: dict, ctx: dict) -> dict:
         "network": vnet and {k: vnet.get(k) for k in ("name", "cidr", "gateway")},
         "policy_count": len(policies),
         "rule_precedence": rule_prec,
+        "policy_rules": policy_rules,  # lines up with "policies"
         "ip_group": {"name": pgroup["name"], "create": pgroup_new} if pgroup_used else None,
         "service_groups": [{"name": n, "create": sgs[n]["new"], "ports": ports_text([m[0] for m in sgs[n]["members"]])} for n in sg_used],
         "members": [p["policy"]["name"] for p in policies],
@@ -1017,6 +1020,157 @@ def drift_lines(dr: dict) -> list[str]:
     if dr.get("order"):
         lines.append("The rules' order (precedence) in Cirrus differs from the design.")
     return lines
+
+
+def _drift_items(dr: dict) -> frozenset:
+    """drift() as a set of differences, by what the rules do (names change when a design is renumbered)."""
+    return frozenset([("changed", c["now"], c["design"]) for c in dr.get("changed") or []]
+                     + [("added", a["text"]) for a in dr.get("added") or []]
+                     + [("missing", m["text"]) for m in dr.get("missing") or []]
+                     + ([("order",)] if dr.get("order") else []))
+
+
+def rules_from_policy(pol: dict, ctx: dict, name: str = "") -> list[dict]:
+    """Design rules that could make this live switch rule, likeliest first; [] when no design rule can (a source
+    address, a protocol with no port). Only a guess: adopt() keeps one only if the rebuilt design matches Cirrus."""
+    cond = pol.get("condition") or {}
+    l3, l4 = cond.get("l3Ips") or {}, {k: v for k, v in (cond.get("l4Services") or {}).items() if v}
+    if _l3_group(l3, "src") or _cidr(l3.get("srcIpAddress"), l3.get("srcMask")):
+        return []
+    action = "allow" if ((pol.get("action") or {}).get("qos") or {}).get("disposition") == "ACCEPT" else "block"
+    proto = str(l4.get("protocol") or "").upper()
+    sg = l4.get("serviceGroup")
+    services: list[tuple[str, dict | None, bool]] = []  # (service id, custom, inbound)
+    if isinstance(sg, dict) and sg.get("name"):
+        services = [(SG_PREFIX + sg["name"], None, False)]
+    elif proto == "ICMP":
+        services = [("icmp", None, False)]
+    elif not proto:
+        services = [("any", None, False)]
+    elif proto in ("TCP", "UDP"):
+        rng = l4.get("srcPortRange") or l4.get("dstPortRange")
+        if not rng:
+            return []
+        a, _, b = str(rng).partition(":")
+        ports = a if not b or a == b else f"{a}-{b}"
+        inbound = bool(l4.get("srcPortRange"))
+        services = [(s["id"], None, inbound) for s in SERVICES if s["proto"] == proto and s["ports"] == ports]
+        services.append(("custom", {"proto": proto, "ports": ports, "name": ""}, inbound))
+    else:
+        return []
+    g = _l3_group(l3, "dst")
+    cidr = _cidr(l3.get("dstIpAddress"), l3.get("dstMask"))
+    if g:
+        dests = [{"kind": "local"}]
+    elif not cidr:
+        dests = [{"kind": "any"}]
+    else:
+        dests = []
+        ip = cidr[:-3] if cidr.endswith("/32") else None
+        if ip and ip == ctx.get("ha_ip"):
+            dests.append({"kind": "ha"})
+        if ip and any(n.get("gateway") == ip for n in ctx.get("networks") or []):
+            dests.append({"kind": "gateway"})
+        dests += [{"kind": "network", "network_id": n["id"]} for n in ctx.get("networks") or [] if n.get("cidr") == cidr]
+        dests.append({"kind": "cidr", "cidr": cidr})
+    out = []
+    for sid, custom, inbound in services:
+        for d in dests:
+            r: dict = {"action": action, "service": sid, "dest": d}
+            if custom:
+                r["custom"] = custom
+            if inbound:
+                r["inbound"] = True
+            if name:
+                r["name"] = name
+            out.append(r)
+    return out
+
+
+def adopt(design: dict, live: list[dict], build: Any, drift_of: Any, ctx: dict) -> dict:
+    """Pull simple Cirrus edits back into a stored design: a rule changed, added or deleted in Cirrus becomes the
+    design rule that makes it. Each change is kept only when the design, rebuilt with it, differs from Cirrus in
+    fewer ways and in no new way, so nothing is guessed. build(design) -> preview; drift_of(preview) -> drift().
+    Shared Com- rules and order changes are left alone (they affect other UNPs, or need the designer)."""
+    cur = {**design, "rules": [dict(r) for r in design.get("rules") or []]}
+    pv = build(cur)
+    dr = drift_of(pv) if pv.get("ok") else None
+    if dr is None:
+        return {"ok": False, "errors": ["The stored design can't be built now, so Cirrus can't be compared with it."] + (pv.get("errors") or []),
+                "adopted": [], "left": [], "design": design}
+    have = _drift_items(dr)
+    adopted: list[str] = []
+    left: list[str] = []
+
+    def try_designs(cands: list[tuple[dict, str]]) -> bool:
+        nonlocal cur, pv, dr, have
+        for d, text in cands:
+            p2 = build(d)
+            if not p2.get("ok"):
+                continue
+            d2 = drift_of(p2)
+            if d2 is None:
+                continue
+            i2 = _drift_items(d2)
+            if i2 < have:  # fewer differences, and none it didn't have before
+                cur, pv, dr, have = d, p2, d2, i2
+                adopted.append(text)
+                return True
+        return False
+
+    def rule_of(pol_name: str) -> int | None:
+        names = [p.get("name") for p in pv.get("policies") or []]
+        return (pv.get("policy_rules") or [])[names.index(pol_name)] if pol_name in names else None
+
+    def with_rules(rules: list[dict]) -> dict:
+        return {**cur, "rules": rules}
+
+    by_name = {p.get("name"): p for p in live}
+    for c in list(dr.get("changed") or []):
+        if ("changed", c["now"], c["design"]) not in have:
+            continue
+        if is_common(c["name"]):
+            left.append(f"{c['name']} ('{c['now']}') is a shared rule other UNPs use; change it in the designer instead.")
+            continue
+        exp = next((p for p in pv.get("policies") or [] if describe_policy(p) == c["design"]), None)
+        i = rule_of(exp.get("name")) if exp else None
+        rules = cur["rules"]
+        if not i:
+            left.append(f"{c['name']} ('{c['now']}'): no single design rule makes it.")
+            continue
+        old = rules[i - 1]
+        cands = [(with_rules([*rules[: i - 1], r, *rules[i:]]), f"Rule {i} now: {c['now']} (was {c['design']}).")
+                 for r in rules_from_policy(by_name.get(c["name"]) or {}, ctx, old.get("name") or "")]
+        if not try_designs(cands):
+            left.append(f"{c['name']} ('{c['now']}'): its design rule makes more than this one switch rule, "
+                        "or no design rule can say it; change it in the designer.")
+    for m in list(dr.get("missing") or []):
+        if ("missing", m["text"]) not in have:
+            continue
+        exp = next((p for p in pv.get("policies") or [] if describe_policy(p) == m["text"]), None)
+        i = rule_of(exp.get("name")) if exp else None
+        if i == 0:
+            ok = try_designs([({**cur, "default_deny": False}, "'Block everything else' is off: its rule was deleted in Cirrus.")])
+        elif i:
+            rules = cur["rules"]
+            ok = try_designs([(with_rules([*rules[: i - 1], *rules[i:]]), f"Rule {i} removed ({m['text']}): deleted in Cirrus.")])
+        else:
+            ok = False
+        if not ok:
+            left.append(f"{m['name']} ('{m['text']}') was deleted in Cirrus, but its design rule makes other switch rules too.")
+    for a in list(dr.get("added") or []):
+        if ("added", a["text"]) not in have:
+            continue
+        lp = by_name.get(a["name"]) or {}
+        rules = cur["rules"]
+        cands = [(with_rules([*rules[:k], r, *rules[k:]]), f"New rule {k + 1}: {a['text']} (added in Cirrus as {a['name']}).")
+                 for r in rules_from_policy(lp, ctx) for k in range(len(rules), -1, -1)]
+        if not try_designs(cands):
+            left.append(f"{a['name']} ('{a['text']}') was added in Cirrus, but no design rule makes it in that place.")
+    if dr.get("order"):
+        left.append("The rules' order in Cirrus differs from the design; reorder them in the designer.")
+    return {"ok": True, "errors": [], "adopted": adopted, "left": left, "design": cur, "drift": dr,
+            "in_sync": dr.get("in_sync", False), "summary": pv.get("summary") or []}
 
 
 def _is_catch_all_drop(pol: dict) -> bool:
