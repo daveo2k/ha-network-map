@@ -1763,13 +1763,27 @@ class OvCirrusNetworkMap extends HTMLElement {
     const room = Math.max(card.clientHeight, card.scrollHeight) - panelEl.offsetHeight - 8;
     const top = Math.max(58, Math.min(Math.round(cur + want - panelEl.getBoundingClientRect().top), room));
     if (Math.abs(top - cur) > 1 || !panelEl.style.top) panelEl.style.top = `${top}px`;
-    window.__ovcPanel = { cur, want, at: Math.round(panelEl.getBoundingClientRect().top), top, room, card: card.className || card.tagName };
+  }
+
+  _panelKeyNow() {
+    return `${this._form ? "form:" : ""}${this._selected}`;
+  }
+
+  /** Put the panel's own scroll back where the user left it (same panel), once its contents have laid out. */
+  _restorePanelScroll() {
+    const p = this.shadowRoot?.querySelector(".panel");
+    const saved = this._panelScroll;
+    if (!p || !saved || saved.key !== this._panelKeyNow()) return;
+    if (Math.abs(p.scrollTop - saved.top) > 1) p.scrollTop = saved.top;
   }
 
   _watchScroll() {
     if (this._scrollWatch) return;
     let queued = false;
-    this._scrollWatch = () => {
+    this._scrollWatch = (ev) => {
+      const t = ev?.target;
+      if (t?.classList?.contains("panel") && performance.now() > (this._panelQuietUntil || 0))
+        this._panelScroll = { key: this._panelKeyNow(), top: t.scrollTop };
       if (queued) return;
       queued = true;
       requestAnimationFrame(() => { queued = false; this._placePanel(); });
@@ -2415,8 +2429,11 @@ class OvCirrusNetworkMap extends HTMLElement {
     if (menu && menuScroll) menu.scrollTop = menuScroll;
     for (const [el, top] of outer) if (el.scrollTop !== top) el.scrollTop = top;
     if (document.scrollingElement && document.scrollingElement.scrollTop !== docTop) document.scrollingElement.scrollTop = docTop;
+    this._panelQuietUntil = performance.now() + 400;
     this._placePanel();
-    requestAnimationFrame(() => requestAnimationFrame(() => this._placePanel()));
+    this._restorePanelScroll();
+    requestAnimationFrame(() => requestAnimationFrame(() => { this._placePanel(); this._restorePanelScroll(); }));
+    setTimeout(() => this._restorePanelScroll(), 300);
     this.style.minHeight = "";
     this._dirty = false;
     this._bind();
