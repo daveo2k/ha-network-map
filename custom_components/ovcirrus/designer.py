@@ -1031,6 +1031,19 @@ def category_text(c: dict) -> list[str]:
     return out + [f"MAC {m}" for m in sorted(str(x).upper() for x in c.get("macMapping") or [])]
 
 
+def arp_policy_ref(arp: dict | None, word: str) -> str | None:
+    """The location or period policy an Access Role Profile (UNP) applies, by name; word: 'location' or 'period'.
+    They're applied at the ARP level. The exact key isn't confirmed (none was attached when this was written), so
+    any key naming that policy counts: 'locationPolicy': {name} or a name string, '...PolicyName', and so on."""
+    for k, v in (arp or {}).items():
+        lk = k.lower()
+        if word in lk and "polic" in lk and not lk.startswith("useexisting"):
+            ref = (v.get("name") or v.get("id")) if isinstance(v, dict) else v
+            if ref not in (None, "", False, True):
+                return str(ref)
+    return None
+
+
 def policy_facts(p: dict) -> list[str]:
     """A location or period policy's settings as short facts ('timeZone: nzst'), for comparing and showing."""
     def when(v: Any) -> Any:
@@ -1074,10 +1087,11 @@ def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: l
         g = _obj(g, "ipGroup")
         if g.get("name") in ipg_used:
             snap["ip_groups"][g["name"]] = sorted(group_cidrs(g))
-    for kind, key, rows in (("location_policies", "locationPolicy", location), ("period_policies", "periodPolicy", period)):
+    for kind, word, rows in (("location_policies", "location", location), ("period_policies", "period", period)):
         if rows is not None and arp is not None:
-            used = (arp.get(key) or {}).get("name") if isinstance(arp.get(key), dict) else arp.get(key)
-            snap[kind] = {r.get("name"): policy_facts(r) for r in rows if isinstance(r, dict) and used and r.get("name") == used}
+            used = arp_policy_ref(arp, word)
+            snap[kind] = {r.get("name"): policy_facts(r) for r in rows if isinstance(r, dict) and used
+                          and used in (str(r.get("name")), str(r.get("id")))}
     if categories is not None and unp:
         snap["iot_categories"] = {c.get("name"): category_text(c) for c in categories
                                   if isinstance(c, dict) and c.get("accessRoleProfile") == unp}
@@ -2082,18 +2096,18 @@ def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None
          "unp": c.get("accessRoleProfile") or None, "enforced": bool(c.get("enforcementStatus")),
          "macs": len(c.get("macMapping") or []), "unp_missing": bool(c.get("accessRoleProfile")) and c.get("accessRoleProfile") not in arp_names}
         for c in categories if isinstance(c, dict)]
-    for kind, key, rows_ in (("location_policies", "locationPolicy", location_policies), ("period_policies", "periodPolicy", period_policies)):
+    for kind, word, rows_ in (("location_policies", "location", location_policies), ("period_policies", "period", period_policies)):
         if rows_ is None:
             out[kind] = None
             continue
         users: dict = {}
         for a in arps or []:
             ao = _obj(a, "arp")
-            ref = ao.get(key)
-            ref = ref.get("name") if isinstance(ref, dict) else ref
+            ref = arp_policy_ref(ao, word)
             if ref:
                 users.setdefault(ref, []).append(ao.get("arpName"))
-        out[kind] = [{"name": r.get("name"), "id": r.get("id"), "settings": policy_facts(r), "used_by": users.get(r.get("name"), [])}
+        out[kind] = [{"name": r.get("name"), "id": r.get("id"), "settings": policy_facts(r),
+                      "used_by": users.get(str(r.get("name")), []) + users.get(str(r.get("id")), [])}
                      for r in rows_ if isinstance(r, dict)]
     out["unused"] = {
         "rules": [r["name"] for r in rule_rows if not r["used"]],
