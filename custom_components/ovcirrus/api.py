@@ -372,6 +372,16 @@ class CirrusClient:
         rows = await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/configuration-groups/ip-groups", optional=True) or []
         return [(r.get("ipGroup") if isinstance(r.get("ipGroup"), dict) else r) for r in rows if isinstance(r, dict)]
 
+    async def get_location_policies(self, org_id: str) -> list[dict]:
+        """Cirrus location policies (match on the switch's system name / location), which a UNP can require."""
+        rows = await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/location-policies", optional=True) or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    async def get_period_policies(self, org_id: str) -> list[dict]:
+        """Cirrus period policies (a date/time window or weekly schedule), which a UNP can require."""
+        rows = await self._get(f"/ov/v1/organizations/{org_id}/network-configuration/period-policies", optional=True) or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
     async def get_iot_categories(self, org_id: str) -> list[dict]:
         """Cirrus IoT categories (Configure > IoT): each built-in or custom category with the classification path
         it matches, the MACs pinned to it, the UNP it sends matched devices to and whether that's enforced."""

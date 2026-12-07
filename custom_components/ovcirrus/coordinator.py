@@ -1554,19 +1554,24 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         except CirrusError as err:
             _LOGGER.debug("Designer: couldn't read service/IP groups for drift: %s", err)
             return []
-        try:
-            cats = await self.client.get_iot_categories(self.org_id)
-        except CirrusError as err:
-            _LOGGER.debug("Designer: couldn't read IoT categories for drift: %s", err)
-            cats = None
-        now = designer.objects_snapshot(live, sgs, ipgs, cats, name)
+        async def opt(call):
+            try:
+                return await call(self.org_id)
+            except CirrusError as err:
+                _LOGGER.debug("Designer: drift read %s failed: %s", getattr(call, "__name__", call), err)
+                return None
+        cats, locs, pers, arps = await asyncio.gather(opt(self.client.get_iot_categories), opt(self.client.get_location_policies),
+                                                      opt(self.client.get_period_policies), opt(self.client.get_access_role_profiles))
+        arp = next(((r.get("arp") or r) for r in arps or [] if (r.get("arp") or r).get("arpName") == name), None)
+        now = designer.objects_snapshot(live, sgs, ipgs, cats, name, arp, locs, pers)
         base = rec.get("objects")
         if not isinstance(base, dict):
             rec["objects"] = now
             await self.store.async_save()
             return []
-        if "iot_categories" in now and "iot_categories" not in base:  # a snapshot from before categories were read
-            base["iot_categories"] = now["iot_categories"]
+        new_kinds = [k for k in now if k not in base]  # a snapshot from before these were read: start them now
+        if new_kinds:
+            base.update({k: now[k] for k in new_kinds})
             await self.store.async_save()
         return designer.objects_drift(base, now)
 

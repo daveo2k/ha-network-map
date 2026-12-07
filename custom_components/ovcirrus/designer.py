@@ -907,7 +907,7 @@ def _flat(obj: Any, path: str = "") -> dict[str, Any]:
             if k in _NOISE or k.endswith("PortName") or (k == "name" and path):
                 continue
             p = f"{path}.{k}" if path else k
-            if isinstance(v, dict) and (k == "serviceGroup" or k.endswith("IpGroup")):
+            if isinstance(v, dict) and (k in ("serviceGroup", "locationPolicy", "periodPolicy") or k.endswith("IpGroup")):
                 if v.get("name") or v.get("id"):
                     out[p] = v.get("name") or v.get("id")
                 continue
@@ -1031,8 +1031,18 @@ def category_text(c: dict) -> list[str]:
     return out + [f"MAC {m}" for m in sorted(str(x).upper() for x in c.get("macMapping") or [])]
 
 
+def policy_facts(p: dict) -> list[str]:
+    """A location or period policy's settings as short facts ('timeZone: nzst'), for comparing and showing."""
+    def when(v: Any) -> Any:
+        if isinstance(v, dict) and "year" in v:
+            return f"{v.get('year'):04}-{v.get('month') or 0:02}-{v.get('day') or 0:02} {v.get('hour') or 0:02}:{v.get('minute') or 0:02}"
+        return v
+    return sorted(f"{_label(k)}: {_val(v)}" for k, v in _flat({k: when(v) for k, v in p.items()}).items() if k != "name")
+
+
 def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: list | None,
-                     categories: list | None = None, unp: str | None = None) -> dict:
+                     categories: list | None = None, unp: str | None = None, arp: dict | None = None,
+                     location: list | None = None, period: list | None = None) -> dict:
     """The shared building blocks this list's rules use, as they are now: each service group's members (policy
     service -> protocol and port) and each IP group's ranges; and the IoT categories that send devices to this UNP.
     Compared later to catch edits made inside them."""
@@ -1064,6 +1074,10 @@ def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: l
         g = _obj(g, "ipGroup")
         if g.get("name") in ipg_used:
             snap["ip_groups"][g["name"]] = sorted(group_cidrs(g))
+    for kind, key, rows in (("location_policies", "locationPolicy", location), ("period_policies", "periodPolicy", period)):
+        if rows is not None and arp is not None:
+            used = (arp.get(key) or {}).get("name") if isinstance(arp.get(key), dict) else arp.get(key)
+            snap[kind] = {r.get("name"): policy_facts(r) for r in rows if isinstance(r, dict) and used and r.get("name") == used}
     if categories is not None and unp:
         snap["iot_categories"] = {c.get("name"): category_text(c) for c in categories
                                   if isinstance(c, dict) and c.get("accessRoleProfile") == unp}
@@ -1073,19 +1087,22 @@ def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: l
 def objects_drift(before: dict, now: dict) -> list[str]:
     """What changed inside the shared service groups and IP groups since the designer last ran."""
     lines = []
-    for kind, word in (("service_groups", "Service group"), ("ip_groups", "IP group"), ("iot_categories", "IoT category")):
+    for kind, word in (("service_groups", "Service group"), ("ip_groups", "IP group"), ("iot_categories", "IoT category"),
+                       ("location_policies", "Location policy"), ("period_policies", "Period policy")):
         if kind not in before or kind not in now:
             continue  # not read then, or can't be read now: nothing to compare
         b, n = before.get(kind) or {}, now.get(kind) or {}
-        cat = kind == "iot_categories"
+        cat = kind != "service_groups" and kind != "ip_groups"
         for name in sorted(set(b) | set(n)):
             if name not in n:
-                lines.append(f"{word} {name} " + ("no longer sends devices to this UNP, or is gone." if cat
+                lines.append(f"{word} {name} " + (("no longer sends devices to this UNP, or is gone." if kind == "iot_categories"
+                                                   else "is no longer used by this UNP, or is gone.") if cat
                                                   else "is no longer used by these rules, or is gone."))
                 continue
             if name not in b:
                 if cat:  # a rule naming a new group shows as changed already; a category has no rule
-                    lines.append(f"{word} {name} now sends devices to this UNP ({'; '.join(n[name])}).")
+                    lines.append(f"{word} {name} " + ("now sends devices to this UNP" if kind == "iot_categories"
+                                                      else "is now used by this UNP") + f" ({'; '.join(n[name])}).")
                 continue
             gone, new = sorted(set(b[name]) - set(n[name])), sorted(set(n[name]) - set(b[name]))
             if gone or new:
@@ -1978,7 +1995,8 @@ def _member_names(obj: dict, *keys: str) -> list[str]:
 
 def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None = None,
                  service_groups: list | None = None, policy_services: list | None = None,
-                 service_ports: list | None = None, categories: list | None = None) -> dict:
+                 service_ports: list | None = None, categories: list | None = None,
+                 location_policies: list | None = None, period_policies: list | None = None) -> dict:
     """Which Cirrus policy objects are in use and which aren't (a read; nothing is sent).
 
     A switch rule is used when a rule list holds it; a list when an Access Role Profile (UNP) points at it;
@@ -2064,11 +2082,25 @@ def policy_audit(policies: list, lists: list, arps: list, ip_groups: list | None
          "unp": c.get("accessRoleProfile") or None, "enforced": bool(c.get("enforcementStatus")),
          "macs": len(c.get("macMapping") or []), "unp_missing": bool(c.get("accessRoleProfile")) and c.get("accessRoleProfile") not in arp_names}
         for c in categories if isinstance(c, dict)]
+    for kind, key, rows_ in (("location_policies", "locationPolicy", location_policies), ("period_policies", "periodPolicy", period_policies)):
+        if rows_ is None:
+            out[kind] = None
+            continue
+        users: dict = {}
+        for a in arps or []:
+            ao = _obj(a, "arp")
+            ref = ao.get(key)
+            ref = ref.get("name") if isinstance(ref, dict) else ref
+            if ref:
+                users.setdefault(ref, []).append(ao.get("arpName"))
+        out[kind] = [{"name": r.get("name"), "id": r.get("id"), "settings": policy_facts(r), "used_by": users.get(r.get("name"), [])}
+                     for r in rows_ if isinstance(r, dict)]
     out["unused"] = {
         "rules": [r["name"] for r in rule_rows if not r["used"]],
         "rules_only_in_unused_lists": [r["name"] for r in rule_rows if r["used"] and not r["live"] and r["lists"]],
         "lists": [lr["name"] for lr in list_rows if not lr["profiles"] and not lr["default"]],
-        **{k: [x["name"] for x in (out[k] or []) if not x["used_by"]] for k in ("ip_groups", "service_groups", "policy_services", "custom_service_ports")},
+        **{k: [x["name"] for x in (out[k] or []) if not x["used_by"]] for k in ("ip_groups", "service_groups", "policy_services", "custom_service_ports",
+                                                                                 "location_policies", "period_policies")},
     }
     return out
 
