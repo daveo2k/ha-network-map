@@ -1031,6 +1031,12 @@ class OvCirrusNetworkMap extends HTMLElement {
   }
 
   disconnectedCallback() {
+    if (this._scrollWatch) {
+      window.removeEventListener("scroll", this._scrollWatch, { capture: true });
+      window.removeEventListener("resize", this._scrollWatch);
+      this.shadowRoot?.removeEventListener("scroll", this._scrollWatch, { capture: true });
+      this._scrollWatch = null;
+    }
     clearInterval(this._timer);
     this._timer = null;
     clearInterval(this._rTimer);
@@ -1743,8 +1749,39 @@ class OvCirrusNetworkMap extends HTMLElement {
     out.maxY = Math.max(...out.nodes.map((n) => n._y + (n._ch || CHIP_H)), ...out.groups.map((g) => g._y + g._h));
   }
 
+  /** Keep the details / edit panel at the top of what's on screen: measure where it actually is and move it by the
+   *  difference, whatever scrolled (the page, HA's view, the card). Runs after each draw, once the draw has settled,
+   *  and on any scroll, so a scroll that happens after the panel opens can't leave it off screen. */
+  _placePanel() {
+    const panelEl = this.shadowRoot?.querySelector(".panel");
+    if (!panelEl || this.hasAttribute("phone")) return;
+    const card = panelEl.offsetParent;
+    if (!card) return;
+    panelEl.style.maxHeight = `min(70%, ${Math.max(240, window.innerHeight - 96)}px)`;
+    const cur = parseFloat(panelEl.style.top) || 58;
+    const want = Math.max(8, card.getBoundingClientRect().top + 58);
+    const room = Math.max(card.clientHeight, card.scrollHeight) - panelEl.offsetHeight - 8;
+    const top = Math.max(58, Math.min(Math.round(cur + want - panelEl.getBoundingClientRect().top), room));
+    if (Math.abs(top - cur) > 1 || !panelEl.style.top) panelEl.style.top = `${top}px`;
+    window.__ovcPanel = { cur, want, at: Math.round(panelEl.getBoundingClientRect().top), top, room, card: card.className || card.tagName };
+  }
+
+  _watchScroll() {
+    if (this._scrollWatch) return;
+    let queued = false;
+    this._scrollWatch = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => { queued = false; this._placePanel(); });
+    };
+    window.addEventListener("scroll", this._scrollWatch, { capture: true, passive: true });
+    this.shadowRoot.addEventListener("scroll", this._scrollWatch, { capture: true, passive: true });
+    window.addEventListener("resize", this._scrollWatch, { passive: true });
+  }
+
   // ---------- render ----------
   _render() {
+    this._watchScroll();
     const cfg = this._config;
     const site = this._sites?.[this._siteIdx];
     const prevVp = this.shadowRoot.querySelector(".viewport");
@@ -2378,23 +2415,8 @@ class OvCirrusNetworkMap extends HTMLElement {
     if (menu && menuScroll) menu.scrollTop = menuScroll;
     for (const [el, top] of outer) if (el.scrollTop !== top) el.scrollTop = top;
     if (document.scrollingElement && document.scrollingElement.scrollTop !== docTop) document.scrollingElement.scrollTop = docTop;
-    // Open the panel at the top of what's on screen, whatever scrolled (the page, HA's view, or the card itself):
-    // measure where it actually lands and move it by the difference. Kept there while the same panel is redrawn.
-    if (panelEl && !this.hasAttribute("phone")) {
-      const key = `${this._form ? "form:" : ""}${this._selected}`;
-      const card = panelEl.offsetParent;
-      if (card) {
-        panelEl.style.maxHeight = `min(70%, ${Math.max(240, window.innerHeight - 96)}px)`;
-        if (key !== this._panelKey) {
-          panelEl.style.top = "58px";
-          const want = Math.max(8, card.getBoundingClientRect().top + 58);
-          this._panelTop = 58 + Math.round(want - panelEl.getBoundingClientRect().top);
-          this._panelKey = key;
-        }
-        const room = Math.max(card.clientHeight, card.scrollHeight) - panelEl.offsetHeight - 8;
-        panelEl.style.top = `${Math.max(58, Math.min(this._panelTop, room))}px`;
-      }
-    } else if (!panelEl) this._panelKey = null;
+    this._placePanel();
+    requestAnimationFrame(() => requestAnimationFrame(() => this._placePanel()));
     this.style.minHeight = "";
     this._dirty = false;
     this._bind();
