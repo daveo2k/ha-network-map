@@ -892,6 +892,189 @@ def _when_text(pol: dict) -> str:
     return f" ({'; '.join(bits)})" if bits else ""
 
 
+# ---------------------------------------------------------------- full comparison
+# Read-back noise: ids, Cirrus's own '__' labels, status, copies of groups embedded in a rule, assignments (compared
+# on their own), port labels. Unset, false, zero, 'NONE' and 0.0.0.0 all mean "not set", as Cirrus mixes them.
+_NOISE = {"id", "childStatus", "configStatus", "isInUse", "conflictedFieldNames", "assignments", "inUseAssignments",
+          "data", "policiesData", "aclAndQos", "saveAsDistinct", "site", "device", "mappingType"}
+
+
+def _flat(obj: Any, path: str = "") -> dict[str, Any]:
+    """Every setting in a Cirrus object as 'a.b.c' -> value, without read-back noise; groups by name."""
+    out: dict[str, Any] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in _NOISE or k.endswith("PortName") or (k == "name" and path):
+                continue
+            p = f"{path}.{k}" if path else k
+            if isinstance(v, dict) and (k == "serviceGroup" or k.endswith("IpGroup")):
+                if v.get("name") or v.get("id"):
+                    out[p] = v.get("name") or v.get("id")
+                continue
+            out.update(_flat(v, p))
+    elif isinstance(obj, list):
+        items = [x for x in obj if x is not None]
+        if items:
+            out[path] = tuple(sorted(repr(sorted(_flat(x).items())) if isinstance(x, dict) else repr(x) for x in items))
+    elif obj not in (None, False, "", 0, "NONE", "0.0.0.0"):
+        out[path] = obj
+    return out
+
+
+_LABELS = {
+    "action.qos.disposition": "allow/block", "action.qos.priority": "priority", "precedence": "precedence",
+    "validityPeriod.type": "schedule", "advancedOptions.enabled": "on/off", "advancedOptions.logMatches": "logging",
+    "advancedOptions.reflexive": "reflexive", "advancedOptions.sendTrap": "send trap", "advancedOptions.save": "save",
+    "advancedOptions.defaultList": "default list", "condition.l3Ips.fragment": "fragments",
+    "condition.l3Ips.srcIpAddress": "source address", "condition.l3Ips.srcMask": "source mask",
+    "condition.l3Ips.srcIpGroup": "source IP group", "condition.l3Ips.dstIpAddress": "destination",
+    "condition.l3Ips.dstMask": "destination mask", "condition.l3Ips.dstIpGroup": "destination IP group",
+    "condition.l4Services.protocol": "protocol", "condition.l4Services.dstPortRange": "destination port",
+    "condition.l4Services.srcPortRange": "source port", "condition.l4Services.serviceGroup": "service group",
+}
+
+
+def _label(path: str) -> str:
+    if path in _LABELS:
+        return _LABELS[path]
+    parts = path.split(".")
+    return " ".join(re.sub(r"(?<!^)(?=[A-Z])", " ", p).lower() for p in (parts[1:] if parts[0] == "condition" else parts))
+
+
+def _val(v: Any) -> str:
+    return "not set" if v is None else "on" if v is True else ", ".join(str(x) for x in v) if isinstance(v, tuple) else str(v)
+
+
+_RULE_DEFAULTS = {"advancedOptions.enabled": "YES", "advancedOptions.reflexive": "IGNORE", "advancedOptions.logMatches": "NO",
+                  "advancedOptions.save": "YES", "advancedOptions.sendTrap": "IGNORE", "advancedOptions.defaultList": "NO",
+                  "validityPeriod.type": "ALL_THE_TIME"}
+
+
+def _rflat(pol: dict) -> dict[str, Any]:
+    """_flat for a switch rule, with the settings Cirrus fills in when they're left out."""
+    return {**_RULE_DEFAULTS, **_flat(pol)}
+
+
+def field_diff(design: dict, now: dict, skip: tuple = ("name",), rule: bool = True) -> list[str]:
+    """Every setting that differs between what the designer makes and what Cirrus has, as 'logging: NO → YES'."""
+    fl = _rflat if rule else _flat
+    a, b = fl(design), fl(now)
+    def show(v: Any, other: Any) -> str:  # a flag left out is off
+        return "off" if v is None and isinstance(other, bool) else "on" if v is True else _val(v)
+    return [f"{_label(k)}: {show(a.get(k), b.get(k))} → {show(b.get(k), a.get(k))}" for k in sorted(set(a) | set(b))
+            if k not in skip and a.get(k) != b.get(k)]
+
+
+# What a design rule can say about a switch rule; anything else set in Cirrus can't be pulled back into a design.
+_DESIGN_PATHS = {"name", "precedence", "action.qos.disposition", "condition.l3Ips.dstIpAddress", "condition.l3Ips.dstMask",
+                 "condition.l3Ips.useExistingDstIpGroup", "condition.l3Ips.dstIpGroup", "condition.l4Services.protocol",
+                 "condition.l4Services.dstPortRange", "condition.l4Services.srcPortRange", "condition.l4Services.serviceGroup",
+                 "condition.l4Services.serviceGroup.type"}
+
+
+def _unsayable(pol: dict) -> str | None:
+    """Why no design rule can make this live switch rule (the settings only Cirrus can hold), or None."""
+    made = _rflat(_policy("x", 1, {"id": "any", "name": "", "proto": "", "ports": ""}, None, None, "Accept", None, "")["policy"])
+    have = _rflat(pol)
+    bad = [k for k in sorted(set(made) | set(have)) if k not in _DESIGN_PATHS and ".useExisting" not in k and made.get(k) != have.get(k)]
+    if not bad:
+        return None
+    txt = []
+    for k in bad:
+        if k == "advancedOptions.enabled" and str(have.get(k)).upper() == "NO":
+            txt.append("keep a rule that's switched off")
+        elif k == "validityPeriod.type" or k.startswith("validityPeriod."):
+            txt.append("give a rule a schedule") if "give a rule a schedule" not in txt else None
+        else:
+            txt.append(f"set {_label(k)} ({_val(have.get(k))})")
+    return "the design can't " + "; ".join(txt)
+
+
+def unp_drift(expected_arp: dict, live_arp: dict, expected_targets: dict[str, str | None],
+              live_assign: list[dict], list_name_: str | None, list_targets: set[str] | None) -> list[str]:
+    """Differences in the UNP itself and where it and its list are assigned. expected_targets: target (switch MAC or
+    group id) -> VLAN as the design sets it; live_assign: the UNP's assignments as Cirrus returns them by id;
+    list_targets: where the policy list is assigned (None when unknown)."""
+    lines = [f"UNP setting {x}" for x in field_diff(expected_arp, live_arp, skip=("arpName", "policyList", "mappingType"), rule=False)]
+    live_pl = ((live_arp.get("policyList") or {}).get("name"))
+    if list_name_ and live_pl != list_name_:
+        lines.append(f"UNP uses policy list {live_pl or 'none'} (the design uses {list_name_}).")
+    live_t: dict[str, str | None] = {}
+    for a in live_assign or []:
+        t = a.get("deviceMac") or a.get("groupId") or (a.get("group") or {}).get("id")
+        if t:
+            vl = (a.get("vlanTunnelMapping") or {}).get("vlans") or []
+            live_t[str(t).upper()] = ",".join(str(v) for v in vl) or None
+    exp_t = {str(k).upper(): v for k, v in expected_targets.items()}
+    for t in sorted(set(exp_t) - set(live_t)):
+        lines.append(f"UNP no longer assigned to {t} (the design assigns it there).")
+    for t in sorted(set(live_t) - set(exp_t)):
+        lines.append(f"UNP also assigned to {t} in Cirrus (not in the design).")
+    for t in sorted(set(exp_t) & set(live_t)):
+        if (exp_t[t] or "0") != (live_t[t] or "0"):
+            lines.append(f"UNP on {t} maps VLAN {live_t[t] or 'none'} (the design maps {exp_t[t] or 'none'}).")
+    if list_targets is not None:
+        lt = {str(t).upper() for t in list_targets}
+        for t in sorted(set(exp_t) - lt):
+            lines.append(f"Policy list {list_name_} isn't assigned to {t} (the UNP is).")
+        for t in sorted(lt - set(exp_t)):
+            lines.append(f"Policy list {list_name_} is also assigned to {t} (not in the design).")
+    return lines
+
+
+def objects_snapshot(live: list[dict], service_groups: list | None, ip_groups: list | None) -> dict:
+    """The shared building blocks this list's rules use, as they are now: each service group's members (policy
+    service -> protocol and port) and each IP group's ranges. Compared later to catch edits made inside them."""
+    sg_used, ipg_used = set(), set()
+    for p in live:
+        f = _flat(p)
+        if f.get("condition.l4Services.serviceGroup"):
+            sg_used.add(str(f["condition.l4Services.serviceGroup"]))
+        for k in ("condition.l3Ips.dstIpGroup", "condition.l3Ips.srcIpGroup"):
+            if f.get(k):
+                ipg_used.add(str(f[k]))
+    snap: dict = {"service_groups": {}, "ip_groups": {}}
+    for g in service_groups or []:
+        g = _obj(g, "serviceGroup")
+        if g.get("name") in sg_used:
+            members = []
+            for s in g.get("services") or (g.get("data") or {}).get("services") or []:
+                if not isinstance(s, dict):
+                    members.append(str(s))
+                    continue
+                s = s.get("service") if isinstance(s.get("service"), dict) else s
+                for side in ("dst", "src"):
+                    sp = s.get(f"{side}ServicePort") or {}
+                    if sp:
+                        a, b = sp.get("startPort"), sp.get("endPort") or sp.get("startPort")
+                        members.append(f"{s.get('name')}: {sp.get('protocol') or s.get('protocol')} {side} {a}" + (f"-{b}" if b != a else ""))
+            snap["service_groups"][g["name"]] = sorted(members)
+    for g in ip_groups or []:
+        g = _obj(g, "ipGroup")
+        if g.get("name") in ipg_used:
+            snap["ip_groups"][g["name"]] = sorted(group_cidrs(g))
+    return snap
+
+
+def objects_drift(before: dict, now: dict) -> list[str]:
+    """What changed inside the shared service groups and IP groups since the designer last ran."""
+    lines = []
+    for kind, word in (("service_groups", "Service group"), ("ip_groups", "IP group")):
+        b, n = before.get(kind) or {}, now.get(kind) or {}
+        for name in sorted(set(b) | set(n)):
+            if name not in n:
+                if name in b:
+                    lines.append(f"{word} {name} is no longer used by these rules, or is gone.")
+                continue
+            if name not in b:
+                continue  # newly used: its rule shows as changed or added already
+            gone, new = sorted(set(b[name]) - set(n[name])), sorted(set(n[name]) - set(b[name]))
+            if gone or new:
+                lines.append(f"{word} {name} changed in Cirrus: " + "; ".join(
+                    x for x in (f"now has {', '.join(new)}" if new else "", f"no longer has {', '.join(gone)}" if gone else "") if x) + ".")
+    return lines
+
+
 def _overlap(a: dict, b: dict, sg_ports: dict) -> bool:
     """Whether some packet could match both rules (destination and service; erring towards yes)."""
     def nets(pol: dict) -> list | None:
@@ -1009,22 +1192,23 @@ def drift(unp: str, expected: list[dict], live: list[dict], removed: Any = ()) -
     removed: rule names taken out with 'remove' (the design still lists them)."""
     rm = {_base_name(n, unp) for n in removed or ()}
     exp = [p for p in expected if _base_name(p.get("name"), unp) not in rm]
-    ek = {_pol_key(p) for p in exp}
-    lk = {_pol_key(p) for p in live}
-    exp_left = {_base_name(p.get("name"), unp): p for p in exp if _pol_key(p) not in lk}
+    ek = {_full(p) for p in exp}
+    lk = {_full(p) for p in live}
+    exp_left = {_base_name(p.get("name"), unp): p for p in exp if _full(p) not in lk}
     out: dict = {"changed": [], "added": [], "missing": [], "order": False}
     for lp in sorted(live, key=lambda p: -(p.get("precedence") or 0)):
-        if _pol_key(lp) in ek:
+        if _full(lp) in ek:
             continue
         e = exp_left.pop(_base_name(lp.get("name"), unp), None)
         if e is None:
-            # Same traffic, different schedule or on/off: the design then names its rule differently (a shared
-            # rule gets a '-2' twin, since a scheduled one can't be reused), so pair them by what they match.
+            # Same traffic, different settings: the design may name its rule differently (a shared rule gets a
+            # '-2' twin when a scheduled one can't be reused), so pair them by what they match.
             what = _pol_key(lp)[:-1]
             k = next((k for k, p in exp_left.items() if _pol_key(p)[:-1] == what), None)
             e = exp_left.pop(k) if k is not None else None
         if e:
-            out["changed"].append({"name": lp.get("name"), "now": describe_policy(lp), "design": describe_policy(e)})
+            out["changed"].append({"name": lp.get("name"), "now": describe_policy(lp), "design": describe_policy(e),
+                                   "fields": field_diff(e, lp)})
         else:
             out["added"].append({"name": lp.get("name"), "text": describe_policy(lp)})
     out["missing"] = [{"name": p.get("name"), "text": describe_policy(p)} for p in exp_left.values()]
@@ -1033,7 +1217,7 @@ def drift(unp: str, expected: list[dict], live: list[dict], removed: Any = ()) -
     def seq(rules: list[dict]) -> list:
         s: list = []
         for p in sorted(rules, key=lambda p: -(p.get("precedence") or 0)):
-            k = _pol_key(p)
+            k = _full(p)
             if k in both and k not in s:
                 s.append(k)
         return s
@@ -1042,35 +1226,33 @@ def drift(unp: str, expected: list[dict], live: list[dict], removed: Any = ()) -
     return out
 
 
+def _full(pol: dict) -> frozenset:
+    """Every setting of a switch rule but its name and precedence (order is compared on its own)."""
+    return frozenset((k, v) for k, v in _rflat(pol).items() if k not in ("name", "precedence"))
+
+
+def _changed_item(c: dict) -> tuple:
+    return ("changed", c["now"], c["design"], tuple(x for x in c.get("fields") or [] if not x.startswith("precedence:")))
+
+
 def drift_lines(dr: dict) -> list[str]:
     """drift() as short lines for the panel."""
-    lines = [f"Changed in Cirrus: {c['name']} now '{c['now']}' (the design makes '{c['design']}')." for c in dr.get("changed") or []]
+    lines = [f"Changed in Cirrus: {c['name']} " + (f"now '{c['now']}' (the design makes '{c['design']}')" if c['now'] != c['design'] else "")
+             + ("; " if c['now'] != c['design'] and c.get('fields') else "") + "; ".join(c.get("fields") or []) + "."
+             for c in dr.get("changed") or []]
     lines += [f"Added in Cirrus, not in the design: {a['name']} ('{a['text']}')." for a in dr.get("added") or []]
     lines += [f"In the design but not in Cirrus: {m['name']} ('{m['text']}')." for m in dr.get("missing") or []]
     if dr.get("order"):
         lines.append("The rules' order (precedence) in Cirrus differs from the design.")
-    return lines
+    return lines + list(dr.get("unp") or []) + list(dr.get("objects") or [])
 
 
 def _drift_items(dr: dict) -> frozenset:
     """drift() as a set of differences, by what the rules do (names change when a design is renumbered)."""
-    return frozenset([("changed", c["now"], c["design"]) for c in dr.get("changed") or []]
+    return frozenset([_changed_item(c) for c in dr.get("changed") or []]
                      + [("added", a["text"]) for a in dr.get("added") or []]
                      + [("missing", m["text"]) for m in dr.get("missing") or []]
                      + ([("order",)] if dr.get("order") else []))
-
-
-def _unsayable(pol: dict) -> str | None:
-    """Why no design rule can make this live switch rule, or None when one might."""
-    l3 = (pol.get("condition") or {}).get("l3Ips") or {}
-    if _l3_group(l3, "src") or _cidr(l3.get("srcIpAddress"), l3.get("srcMask")):
-        return "the design can't match a source address"
-    kind, _, on = _when(pol)
-    if kind != "ALL_THE_TIME":
-        return "the design can't give a rule a schedule"
-    if not on:
-        return "the design can't keep a rule that's switched off"
-    return None
 
 
 def rules_from_policy(pol: dict, ctx: dict, name: str = "") -> list[dict]:
@@ -1170,7 +1352,7 @@ def adopt(design: dict, live: list[dict], build: Any, drift_of: Any, ctx: dict) 
 
     by_name = {p.get("name"): p for p in live}
     for c in list(dr.get("changed") or []):
-        if ("changed", c["now"], c["design"]) not in have:
+        if _changed_item(c) not in have:
             continue
         why = _unsayable(by_name.get(c["name"]) or {})
         if is_common(c["name"]):

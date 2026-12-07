@@ -1497,19 +1497,69 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             live, members, _, _ = await self._designer_live_list(rec["list"])
             rules = [{"name": p.get("name"), "precedence": p.get("precedence"), "text": designer.describe_policy(p)}
                      for p in sorted(live, key=lambda p: -(p.get("precedence") or 0))]
-            dr = self._designer_drift(name, rec, live, members, ctx)
+            dr = await self._designer_drift(name, rec, live, members, ctx)
         return {"ok": True, "name": name, "list": rec.get("list"), "design": rec["design"], "summary": pv["summary"],
                 "policies": rec.get("policies") or [], "rules": rules, "drift": dr,
                 "drift_lines": designer.drift_lines(dr) if dr else []}
 
-    def _designer_drift(self, name: str, rec: dict, live: list[dict], members: list[str], ctx: dict) -> dict | None:
-        """How the UNP's list in Cirrus differs from what its stored design makes (built the way the list was:
-        with shared rules or without). None when the design can't be built (then nothing is claimed)."""
+    async def _designer_drift(self, name: str, rec: dict, live: list[dict], members: list[str], ctx: dict) -> dict | None:
+        """How the UNP in Cirrus differs from what its stored design makes, setting by setting: its list's rules
+        (built the way the list was: with shared rules or without), the UNP itself and where it and its list are
+        assigned, and the shared service and IP groups its rules use. None when the design can't be built."""
         common = any(designer.is_common(m) for m in members)
         pv = designer.build_preview({**rec["design"], "name": name, "common": common}, {**ctx, "unps": []})
         if not pv["ok"]:
             return None
-        return designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or [])
+        dr = designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or [])
+        dr["unp"] = await self._designer_unp_drift(name, rec, pv)
+        dr["objects"] = await self._designer_objects_drift(rec, live)
+        dr["in_sync"] = dr["in_sync"] and not dr["unp"] and not dr["objects"]
+        return dr
+
+    async def _designer_unp_drift(self, name: str, rec: dict, pv: dict) -> list[str]:
+        """The UNP's own settings, its VLAN on each target, and where its policy list is assigned."""
+        q = next((r for r in pv.get("requests") or [] if r["method"] == "POST" and r["path"].endswith("/arps")), None)
+        if q is None:
+            return []
+        body = q["body"]
+        exp_t: dict[str, str | None] = {}
+        for k, key in (("devices", "deviceMac"), ("deviceGroups", "deviceGroupId")):
+            for a in (body.get("assignment") or {}).get(k) or []:
+                vl = (a.get("vlanTunnelMapping") or {}).get("vlans") or []
+                exp_t[str(a.get(key))] = ",".join(str(v) for v in vl) or None
+        try:
+            rows = await self.client.get_access_role_profiles(self.org_id)
+            row = next((r for r in rows if (r.get("arp") or r).get("arpName") == name), None)
+            if row is None:
+                return [f"The UNP {name} isn't in Cirrus any more."]
+            detail = await self.client.get_access_role_profile(self.org_id, (row.get("arp") or row).get("id"))
+            lists = await self.client.get_policy_lists(self.org_id)
+        except CirrusError as err:
+            _LOGGER.debug("Designer: couldn't read the UNP %s for drift: %s", name, err)
+            return [f"Couldn't read the UNP {name} from Cirrus, so its own settings weren't compared."]
+        live_arp = detail.get("arp") if isinstance(detail.get("arp"), dict) else (row.get("arp") or row)
+        lrow = next((r for r in lists if designer.row_name_id(r)[0] == rec.get("list")), None)
+        lt = None
+        if lrow is not None:
+            lt = {str(a.get("deviceMac") or a.get("groupId") or (a.get("group") or {}).get("id"))
+                  for a in lrow.get("assignments") or [] if a.get("deviceMac") or a.get("groupId") or (a.get("group") or {}).get("id")}
+        return designer.unp_drift(body.get("arp") or {}, live_arp or {}, exp_t, detail.get("assignments") or [],
+                                  rec.get("list"), lt)
+
+    async def _designer_objects_drift(self, rec: dict, live: list[dict]) -> list[str]:
+        """Edits inside the shared service groups and IP groups the rules use, against the snapshot taken when the
+        designer last wrote or accepted them (taken now, and saved, when there's none yet)."""
+        try:
+            sgs, ipgs = await asyncio.gather(self.client.get_service_groups(self.org_id), self.client.get_ip_groups(self.org_id))
+        except CirrusError as err:
+            _LOGGER.debug("Designer: couldn't read service/IP groups for drift: %s", err)
+            return []
+        now = designer.objects_snapshot(live, sgs, ipgs)
+        if not isinstance(rec.get("objects"), dict):
+            rec["objects"] = now
+            await self.store.async_save()
+            return []
+        return designer.objects_drift(rec["objects"], now)
 
     async def async_designer_adopt(self, name: str, apply: bool = False) -> dict:
         """Pull simple edits made in Cirrus back into a designed UNP's stored design, so a rebuild keeps them.
@@ -1528,9 +1578,20 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             lambda d: designer.build_preview({**d, "name": name, "common": common}, ctx),
             lambda pv: designer.drift(name, pv.get("policies") or [], live, rec.get("removed") or []),
             ctx)
-        res["drift_lines"] = designer.drift_lines(res.pop("drift", None) or {})
+        dr = res.pop("drift", None) or {}
+        if res["ok"]:
+            # The UNP's own settings can't go into a design; edits inside shared groups are accepted as the new
+            # baseline (the rules keep naming the group, so nothing in the design changes).
+            pv = designer.build_preview({**res["design"], "name": name, "common": common}, ctx)
+            dr["unp"] = await self._designer_unp_drift(name, rec, pv) if pv.get("ok") else []
+            dr["objects"] = await self._designer_objects_drift(rec, live)
+            res["left"] += [f"{x} Change it back in Cirrus; the designer doesn't hold UNP settings." for x in dr["unp"]]
+            res["adopted"] += [f"{x[:-1]}; kept as it is now." for x in dr["objects"]]
+            res["in_sync"] = bool(res.get("in_sync")) and not dr["unp"]
+        res["drift_lines"] = designer.drift_lines(dr)
         if apply and res["ok"] and res["adopted"]:
-            self.store.designed_unps[name] = {**rec, "design": {k: v for k, v in res["design"].items() if k not in ("name", "common")},
+            self.store.designed_unps[name] = {**{k: v for k, v in rec.items() if not (k == "objects" and dr.get("objects"))},
+                                              "design": {k: v for k, v in res["design"].items() if k not in ("name", "common")},
                                               "adopted": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             await self.store.async_save()
             res["saved"] = True
@@ -1655,6 +1716,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         new_rec["design"] = {**rec["design"], "rules": [*old[:at], *rules, *old[at:]]}
         if service_groups is not None:
             new_rec["design"]["service_groups"] = service_groups
+        new_rec.pop("objects", None)  # re-snapshot the groups, new ones included, at the next check
         rec.clear()
         rec.update(new_rec)
         await self.store.async_save()
@@ -1698,7 +1760,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         ctx = await self._designer_ctx()
         pv = designer.build_rebuild(design, live, members, sorted(made_names), ctx, rec["list"], shared, set(by_name))
         # Changes made in Cirrus since the last designer run are replaced by a rebuild: say which, before confirm.
-        dr = self._designer_drift(name, rec, live, members, ctx)
+        dr = await self._designer_drift(name, rec, live, members, ctx)
         pv["drift"] = dr
         if dr and not dr["in_sync"]:
             pv["warnings"] = [f"{name}'s rules were changed outside the designer; a rebuild replaces those changes:",
@@ -1741,6 +1803,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         new_rec["design"] = {k: v for k, v in design.items() if k != "name"}
         new_rec["policies"] = [*made, *leftover]
         new_rec.pop("removed", None)
+        new_rec.pop("objects", None)  # the groups as they are now become the new baseline at the next check
         rec.clear()
         rec.update(new_rec)
         await self.store.async_save()
