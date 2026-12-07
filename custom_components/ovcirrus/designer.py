@@ -1017,6 +1017,12 @@ def drift(unp: str, expected: list[dict], live: list[dict], removed: Any = ()) -
         if _pol_key(lp) in ek:
             continue
         e = exp_left.pop(_base_name(lp.get("name"), unp), None)
+        if e is None:
+            # Same traffic, different schedule or on/off: the design then names its rule differently (a shared
+            # rule gets a '-2' twin, since a scheduled one can't be reused), so pair them by what they match.
+            what = _pol_key(lp)[:-1]
+            k = next((k for k, p in exp_left.items() if _pol_key(p)[:-1] == what), None)
+            e = exp_left.pop(k) if k is not None else None
         if e:
             out["changed"].append({"name": lp.get("name"), "now": describe_policy(lp), "design": describe_policy(e)})
         else:
