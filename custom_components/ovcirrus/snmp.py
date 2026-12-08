@@ -41,6 +41,9 @@ COLUMNS: dict[str, str] = {
 PORT_NAME = re.compile(r"(\d+/\d+/\d+[A-Za-z]?)$")
 OPER = {1: "up", 2: "down", 3: "testing", 5: "dormant", 6: "notPresent", 7: "lowerLayerDown"}
 
+GROUP = 4  # columns per GETBULK
+MAX_REPS = 12  # rows per column per GETBULK: 4 x 12 values stay well inside one 1500-byte packet
+
 AUTH_PROTOCOLS = ("sha", "sha256", "sha512")
 PRIV_PROTOCOLS = ("aes", "aes256")
 
@@ -97,47 +100,74 @@ async def fetch_interfaces(
     except Exception as err:  # noqa: BLE001
         raise SnmpError(f"{host}: {err}") from err
     auth = _auth(user, auth_key, priv_key, auth_proto, priv_proto)
+
+    # One tiny request first. A wrong user or authentication passphrase gets an answer (unknown user / wrong
+    # digest); a privacy (encryption) mismatch gets none: the switch drops what it cannot decrypt, unlogged.
+    err_ind, err_stat, _, _ = await h.get_cmd(
+        engine, auth, target, h.ContextData(), h.ObjectType(h.ObjectIdentity("1.3.6.1.2.1.1.3.0")), lookupMib=False
+    )
+    if err_ind:
+        msg = str(err_ind)
+        if "timeout" in msg.lower():
+            raise SnmpError(
+                f"{host}: no answer once authenticated. The user and authentication passphrase look right "
+                "(a wrong one is refused), so check the privacy passphrase and type (AES vs AES-256)"
+            )
+        raise SnmpError(f"{host}: {msg}")
+    if err_stat:
+        raise SnmpError(f"{host}: {err_stat.prettyPrint()}")
+
     names = list(COLUMNS)
-    prefixes = [COLUMNS[n] + "." for n in names]
+    prefixes = {n: COLUMNS[n] + "." for n in names}
     values: dict[str, dict[int, Any]] = {n: {} for n in names}
-    cursor = {n: COLUMNS[n] for n in names}  # where each column's walk has got to
     taken_at = time.time()
-    for _ in range(200):  # a 54-port switch takes a handful of rounds; this only guards a misbehaving agent
-        active = [n for n in names if cursor[n] is not None]
-        if not active:
-            break
-        err_ind, err_stat, err_idx, binds = await h.bulk_cmd(
-            engine, auth, target, h.ContextData(), 0, 25,
-            *(h.ObjectType(h.ObjectIdentity(cursor[n])) for n in active),
-            lookupMib=False,
-        )
-        if err_ind:
-            raise SnmpError(f"{host}: {err_ind}")
-        if err_stat:
-            raise SnmpError(f"{host}: {err_stat.prettyPrint()}")
-        if not binds:
-            break
-        moved = dict.fromkeys(active, False)
-        # GETBULK answers row by row: binds[i] belongs to column active[i % len(active)].
-        for i, (oid, val) in enumerate(binds):
-            n = active[i % len(active)]
-            if cursor[n] is None:
-                continue
-            o = str(oid)
-            if not o.startswith(prefixes[names.index(n)]) or val.__class__.__name__ in ("EndOfMibView", "NoSuchObject", "NoSuchInstance"):
-                cursor[n] = None
-                continue
-            try:
-                idx = int(o.rsplit(".", 1)[1])
-            except ValueError:
-                cursor[n] = None
-                continue
-            values[n][idx] = val
-            cursor[n] = o
-            moved[n] = True
-        for n, m in moved.items():
-            if not m:
-                cursor[n] = None
+    # A few columns at a time, so each answer fits a single packet: some switches silently drop a reply that
+    # would not fit, which looks exactly like no answer at all.
+    for start in range(0, len(names), GROUP):
+        group = names[start:start + GROUP]
+        cursor: dict[str, str | None] = {n: COLUMNS[n] for n in group}
+        reps = MAX_REPS
+        for _ in range(500):  # guards a misbehaving agent; a 54-port switch needs ~6 rounds per group
+            active = [n for n in group if cursor[n] is not None]
+            if not active:
+                break
+            err_ind, err_stat, _, binds = await h.bulk_cmd(
+                engine, auth, target, h.ContextData(), 0, reps,
+                *(h.ObjectType(h.ObjectIdentity(cursor[n])) for n in active),
+                lookupMib=False,
+            )
+            too_big = bool(err_stat) and "toobig" in err_stat.prettyPrint().lower()
+            if (err_ind and "timeout" in str(err_ind).lower()) or too_big:
+                if reps > 1:
+                    reps = max(1, reps // 3)  # ask for less and try that request again
+                    continue
+            if err_ind:
+                raise SnmpError(f"{host}: {err_ind}")
+            if err_stat:
+                raise SnmpError(f"{host}: {err_stat.prettyPrint()}")
+            if not binds:
+                break
+            moved = dict.fromkeys(active, False)
+            # GETBULK answers row by row: binds[i] belongs to column active[i % len(active)].
+            for i, (oid, val) in enumerate(binds):
+                n = active[i % len(active)]
+                if cursor[n] is None:
+                    continue
+                o = str(oid)
+                if not o.startswith(prefixes[n]) or val.__class__.__name__ in ("EndOfMibView", "NoSuchObject", "NoSuchInstance"):
+                    cursor[n] = None
+                    continue
+                try:
+                    idx = int(o.rsplit(".", 1)[1])
+                except ValueError:
+                    cursor[n] = None
+                    continue
+                values[n][idx] = val
+                cursor[n] = o
+                moved[n] = True
+            for n, m in moved.items():
+                if not m:
+                    cursor[n] = None
     rows: list[dict] = []
     for idx in sorted(set(values["ifName"]) | set(values["ifDescr"])):
         name = next((m.group(1) for v in (values["ifName"].get(idx), values["ifDescr"].get(idx))
