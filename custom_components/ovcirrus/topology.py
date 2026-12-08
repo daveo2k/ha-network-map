@@ -962,16 +962,24 @@ def build_site_map(
         graphic = None
         if node["kind"] == "switch":
             labels = {}
+            infra_ports = set()
             for (sw, port), nb in port_neighbor.items():
                 if sw == key and nb in nodes:
                     labels[port] = nodes[nb]["name"] or nodes[nb].get("mac") or "LLDP neighbour"
+                    if nodes[nb].get("kind") in INFRA_KINDS:
+                        infra_ports.add(port)
             for (owner, port), items in port_buckets.items():
                 if owner == key and port not in labels:
-                    labels[port] = f"{len(items)} wired client{'s' if len(items) != 1 else ''}"
+                    one = nodes.get(items[0][1].mac) if len(items) == 1 else None
+                    labels[port] = (one or {}).get("name") or f"{len(items)} wired client{'s' if len(items) != 1 else ''}"
             serial = next((s for s, k in serial_to_key.items() if k == key), None)
             graphic = switch_graphic(node.get("model"), ports_by_serial.get(serial, []), labels,
                                      extras.port_layouts.get(model_slug(node.get("model"))),
                                      extras.port_vlans.get(serial or ""))
+            for port in infra_ports:  # APs and switches: the card lists these ports first
+                idx = _port_index(port)
+                if idx and str(idx) in graphic.get("ports", {}):
+                    graphic["ports"][str(idx)]["infra"] = True
             # Every front-panel port's counters (one interface-list call covers the whole switch), so the card
             # can show the stats of whichever port is clicked on the graphic.
             graphic["stats"] = {

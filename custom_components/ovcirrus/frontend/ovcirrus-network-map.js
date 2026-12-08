@@ -328,9 +328,9 @@ function histChart(h, metric) {
   const t = (p) => Date.parse(p.time);
   const defs = {
     signal: { src: h.signal, lines: [["RSSI", (p) => num(p.rssi), "dn"], ["Noise floor", (p) => num(p.noisefloor), "nf"]], fmt: (v) => `${Math.round(v)} dBm` },
-    phy: { src: h.phy, lines: [["↓ to client", (p) => phyMbps(p.tx_rate), "dn"], ["↑ from client", (p) => phyMbps(p.rx_rate), "up"]], fmt: fmtMbps },
-    traffic: { src: h.traffic, lines: [["↓ to client", (p) => num(p.tx), "dn"], ["↑ from client", (p) => num(p.rx), "up"]], fmt: fmtBytes },
-    rate: { src: h.rate, lines: [["↓ to device", (p) => num(p.d), "dn"], ["↑ from device", (p) => num(p.u), "up"]], fmt: fmtRate },
+    phy: { src: h.phy, lines: [["↓ Download", (p) => phyMbps(p.tx_rate), "dn"], ["↑ Upload", (p) => phyMbps(p.rx_rate), "up"]], fmt: fmtMbps },
+    traffic: { src: h.traffic, lines: [["↓ Download", (p) => num(p.tx), "dn"], ["↑ Upload", (p) => num(p.rx), "up"]], fmt: fmtBytes },
+    rate: { src: h.rate, lines: [["↓ Download", (p) => num(p.d), "dn"], ["↑ Upload", (p) => num(p.u), "up"]], fmt: fmtRate },
   }[metric];
   const pts = (defs.src || []).filter((p) => !isNaN(t(p))).sort((a, b) => t(a) - t(b));
   if (pts.length < 2) return `<div class="muted hempty">${esc(h.empty || `No ${metric === "phy" ? "link speed" : metric === "rate" ? "traffic" : metric} history for this link in that range yet.`)}</div>`;
@@ -2136,6 +2136,14 @@ class OvCirrusNetworkMap extends HTMLElement {
       ? Object.entries(g.ports || {}).filter(([n, p]) => p.label || g.stats?.[n]?.ifAlias).sort((a, b) => a[0] - b[0])
       : [];
     const hasAlias = linked.some(([n]) => g.stats?.[n]?.ifAlias);
+    const portSort = this._portSort || "port";
+    const nameOf = ([n, p]) => String(g.stats?.[n]?.ifAlias || p.label || "").toLowerCase();
+    const bySort = (a, b) => (portSort === "name" ? nameOf(a).localeCompare(nameOf(b)) || a[0] - b[0] : a[0] - b[0]);
+    const portRows = (list) => list.map(([n, p]) => `<tr><td>1/1/${esc(n)}</td>${hasAlias ? `<td>${esc(g.stats?.[n]?.ifAlias || "")}</td>` : ""}<td>${esc(p.label || "")}</td></tr>`).join("");
+    const infraPorts = linked.filter(([, p]) => p.infra).sort(bySort);
+    const otherPorts = linked.filter(([, p]) => !p.infra).sort(bySort);
+    const sec = (title, list) => list.length ? `<tr class="psub"><td colspan="${hasAlias ? 3 : 2}">${esc(title)}</td></tr>${portRows(list)}` : "";
+    const sortChip = (v, label) => `<button class="vchip clear${portSort === v ? " on" : ""}" style="--c:var(--primary-color)" data-portsort="${v}">${label}</button>`;
     const graphicBlock = !g && sel?.photo
       ? `<div class="pgraphic photo"><img class="photo" src="${esc(sel.photo)}" alt="${esc(sel.name)}"></div>`
       : g
@@ -2143,7 +2151,7 @@ class OvCirrusNetworkMap extends HTMLElement {
           g.type === "switch"
             ? `<div class="legend"><span><i class="led up"></i>up</span><span><i class="led down"></i>down</span><span><i class="led off"></i>disabled</span><span><i class="swatch linked"></i>has neighbour</span></div>${
                 linked.length
-                  ? `<table class="ports">${hasAlias ? `<tr><th>Port</th><th>Alias</th><th>Neighbour</th></tr>` : ""}${linked.map(([n, p]) => `<tr><td>1/1/${esc(n)}</td>${hasAlias ? `<td>${esc(g.stats?.[n]?.ifAlias || "")}</td>` : ""}<td>${esc(p.label || "")}</td></tr>`).join("")}</table>`
+                  ? `<div class="hchips"><span class="muted">Sort</span>${sortChip("port", "Port")}${sortChip("name", "Name")}</div><table class="ports"><tr><th>Port</th>${hasAlias ? "<th>Alias</th>" : ""}<th>Device</th></tr>${sec("Switches and access points", infraPorts)}${sec("Other devices", otherPorts)}</table>`
                   : ""
               }`
             : ""
@@ -3902,7 +3910,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     const mons = (i.monitors || []).filter((m) => m.latency != null).map((m) => `${m.target} ${m.latency} ms`).join(" · ");
     return `${alerts ? `<div class="ualerts">${alerts}</div>` : ""}
       <div class="section"><div class="sublabel">Ports</div>
-        <table class="uports"><tr><th>Port</th><th>Name</th><th>Link</th><th>Trend</th><th class="num" title="Towards the device on this port (WAN: download)">↓</th><th class="num" title="From the device on this port (WAN: upload)">↑</th></tr>${ports}</table></div>
+        <table class="uports"><tr><th>Port</th><th>Name</th><th>Link</th><th>Trend</th><th class="num" title="Download: towards the device on this port">↓ Download</th><th class="num" title="Upload: from the device on this port">↑ Upload</th></tr>${ports}</table></div>
       <div class="section"><div class="sublabel">Bandwidth</div>${this._chartBlock(u, port, range)}</div>
       <div class="section"><div class="sublabel">Internet</div><table>
         ${row("Status", [i.status, i.isp].filter(Boolean).join(" · "))}
@@ -4704,6 +4712,9 @@ class OvCirrusNetworkMap extends HTMLElement {
     root.querySelectorAll("[data-hmetric]").forEach((b) =>
       b.addEventListener("click", () => { this._histMetric = b.dataset.hmetric; this._render(); })
     );
+    root.querySelectorAll("[data-portsort]").forEach((b) =>
+      b.addEventListener("click", () => { this._portSort = b.dataset.portsort; this._render(); })
+    );
     root.querySelectorAll("[data-hrange]").forEach((b) =>
       b.addEventListener("click", () => { this._histRange = b.dataset.hrange; this._render(); })
     );
@@ -5247,6 +5258,7 @@ const STYLE = `
   .legend i.swatch.linked { width:10px; height:8px; border:1.5px solid var(--primary-color); background:#12161a; }
   table.ports { margin-bottom:10px; }
   table.ports th { text-align:left; font-weight:600; font-size:.85em; opacity:.7; }
+  table.ports tr.psub td { font-weight:600; font-size:.8em; text-transform:uppercase; letter-spacing:.04em; opacity:.65; padding-top:8px; font-family:inherit; }
   table.ports td:first-child { font-family:var(--ovc-font-data, ui-monospace, monospace); }
   .ring.hasphoto { background:#fff; }
   .ring img.cphoto { width:70%; height:70%; object-fit:contain; display:block; }
