@@ -186,6 +186,16 @@ class CirrusData:
     maps: dict[str, dict] = field(default_factory=dict)  # site_id -> card tree
 
 
+def _cirrus_ts(v) -> float | None:
+    """A Cirrus ISO time ("2026-12-08T09:32:31.105Z") as epoch seconds, or None."""
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def _int(v) -> int | None:
     try:
         return int(v)
@@ -597,6 +607,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 continue
             cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", *counters)}
             cur["key"] = f"port:{serial}:{name}"
+            cur["_ts"] = _cirrus_ts(r.get("updatedAt"))
             old = (prev.port_stats.get(serial) or {}).get(name) or {}
             moved = any(cur.get(k) != old.get(k) for k in counters)
             if not old or not moved:
@@ -605,8 +616,14 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                     if k in old:
                         cur[k] = old[k]
                 cur["_at"] = old.get("_at", now)
+                if old.get("_ts") is not None:
+                    cur["_ts"] = old["_ts"]
             else:
                 dt = now - old.get("_at", prev.port_stats_at or now)
+                # Prefer the time Cirrus took the two readings over when HA happened to see them change: HA's
+                # view lags by up to a poll, and the same lag skews every port at once.
+                if cur["_ts"] is not None and old.get("_ts") is not None and cur["_ts"] - old["_ts"] > 5:
+                    dt = cur["_ts"] - old["_ts"]
 
                 def delta(k: str, wrap: bool = False) -> float | None:
                     try:
