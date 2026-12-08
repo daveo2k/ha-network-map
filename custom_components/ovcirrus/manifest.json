@@ -20,5 +20,5 @@
     "asyncssh>=2.14.0",
     "pysnmp>=7.1"
   ],
-  "version": "0.3.85"
+  "version": "0.3.86"
 }
