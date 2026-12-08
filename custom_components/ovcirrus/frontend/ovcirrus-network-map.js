@@ -424,6 +424,13 @@ let LINK_GRAPHS = false; // small traffic trend on the map's link labels
 const LINK_GRAPHS_KEY = "ovcirrus-link-graphs";
 // Map layout: "tree" (top-down, the original) or "columns" (left to right: Internet, gateway, switches, APs,
 // clients, each column stacked top to bottom). Remembered per browser; the card's `layout` option is the default.
+const MAP_SORT_KEY = "ovcirrus-map-sort";
+const INFRA_NODE_KINDS = new Set(["gateway", "switch", "ap"]);
+// The switch port a device hangs off ("1/1/31", "via 1/1/9", "port 1/1/25"), as a number for sorting; no port sorts last.
+const portKey = (c) => {
+  const m = String(c.link?.label || c.port_stats?.port || c.stats?.port || "").match(/(\d+)\/(\d+)\/(\d+)/);
+  return m ? +m[1] * 1e6 + +m[2] * 1e3 + +m[3] : Infinity;
+};
 const LAYOUT_KEY = "ovcirrus-layout";
 const COL_MIN_KEY = "ovcirrus-col-min"; // columns layout: the depths shown as icons only
 const COL_TOP = 30; // columns layout: room above the map for the column collapse buttons
@@ -787,6 +794,11 @@ class OvCirrusNetworkMap extends HTMLElement {
       lm = null;
     }
     this._layout = lm === "columns" || lm === "tree" ? lm : this._config.layout === "columns" ? "columns" : "tree";
+    try {
+      this._mapSort = localStorage.getItem(MAP_SORT_KEY) === "port" ? "port" : "name";
+    } catch (e) {
+      this._mapSort = "name";
+    }
     let ru = null, rr = null, r1 = null;
     try {
       ru = localStorage.getItem(RATE_UNIT_KEY);
@@ -1416,8 +1428,17 @@ class OvCirrusNetworkMap extends HTMLElement {
   _colKids(n) {
     if (this._drillOn && n._depth > 0) return []; // phone: two columns, the device in focus and its children
     if (!n.groups.some((g) => g.children.length) || (n._depth >= 2 && this._isCollapsed(n))) return [];
-    const kids = n.groups.flatMap((g) => g.children.map((c) => ({ c, g })));
-    return VLAN_SELECTED === null ? kids : kids.filter(({ c }) => this._inVlan(c, VLAN_SELECTED));
+    const all = n.groups.flatMap((g) => g.children.map((c) => ({ c, g })));
+    const kids = VLAN_SELECTED === null ? all : all.filter(({ c }) => this._inVlan(c, VLAN_SELECTED));
+    // Switches and APs first, then everything else; each part by name or by the port it is on.
+    const name = (c) => String(c.name || c.mac || "").toLowerCase();
+    const cmp = this._mapSort === "port"
+      ? (a, b) => portKey(a.c) - portKey(b.c) || name(a.c).localeCompare(name(b.c))
+      : (a, b) => name(a.c).localeCompare(name(b.c)) || portKey(a.c) - portKey(b.c);
+    const infra = kids.filter(({ c }) => INFRA_NODE_KINDS.has(c.kind)).sort(cmp);
+    const rest = kids.filter(({ c }) => !INFRA_NODE_KINDS.has(c.kind)).sort(cmp);
+    if (infra.length && rest.length) rest[0] = { ...rest[0], sectionBreak: true };
+    return [...infra, ...rest];
   }
 
   // In the VLAN: a client whose VLAN it is; a device whose link carries it, or with anything below it that is
@@ -1540,8 +1561,9 @@ class OvCirrusNetworkMap extends HTMLElement {
       let bottom = n._y + (n._ch || CHIP_H);
       const kids = this._colKids(n);
       let y = null;
-      kids.forEach(({ c, g }, i) => {
+      kids.forEach(({ c, g, sectionBreak }, i) => {
         const first = y === null;
+        if (sectionBreak && !first) y += 3 * ROW_GAP; // a clear gap between switches/APs and the other devices
         // A first child sits level with its parent: centres on one line, its labels in the space above.
         if (first) y = Math.max(floor, n._y + ((n._ch || CHIP_H) - (c._ch || CHIP_H)) / 2 - this._colLabelRows(c) * LABEL_ROW);
         const b = place(c, y, first ? floor : y);
@@ -3947,6 +3969,10 @@ class OvCirrusNetworkMap extends HTMLElement {
         <span class="vchips">${[["tree", "Horizontal tree"], ["columns", "Vertical tree"]]
           .map(([k, l]) => `<button class="rchip${this._layout === k ? " on" : ""}" data-layoutmode="${k}" aria-pressed="${this._layout === k}">${l}</button>`)
           .join("")}</span></div>
+      <div class="vrow"><span class="vlab">Sort devices<small>switches and APs first, then the rest${this._layout === "columns" ? "" : " (vertical tree)"}</small></span>
+        <span class="vchips">${[["name", "Name"], ["port", "Port"]]
+          .map(([k, l]) => `<button class="rchip${this._mapSort === k ? " on" : ""}" data-mapsort="${k}" aria-pressed="${this._mapSort === k}">${l}</button>`)
+          .join("")}</span></div>
       ${this._hasUnifi() ? `<div class="vsec">Bandwidth graphs</div>
       <div class="vrow vstack"><span class="vlab">Range buttons<small>which time ranges the gateway chart offers${
         rangesAvailable().length < RANGE_DEFS.length ? "; longer ones need a longer history in the integration options" : ""
@@ -4592,6 +4618,13 @@ class OvCirrusNetworkMap extends HTMLElement {
         if (on && this._rateRanges.length === 1) return; // keep at least one
         this._rateRanges = on ? this._rateRanges.filter((x) => x !== k) : [...this._rateRanges, k];
         keep(RANGES_KEY, JSON.stringify(this._rateRanges));
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-mapsort]").forEach((b) =>
+      b.addEventListener("click", () => {
+        this._mapSort = b.dataset.mapsort === "port" ? "port" : "name";
+        keep(MAP_SORT_KEY, this._mapSort);
         this._render();
       })
     );
