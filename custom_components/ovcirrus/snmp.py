@@ -45,11 +45,15 @@ GROUP = 4  # columns per GETBULK
 MAX_REPS = 12  # rows per column per GETBULK: 4 x 12 values stay well inside one 1500-byte packet
 
 AUTH_PROTOCOLS = ("sha", "sha256", "sha512")
-PRIV_PROTOCOLS = ("aes", "aes256")
+PRIV_PROTOCOLS = ("aes", "aes192", "aes256", "aes192b", "aes256b")  # b = Blumenthal key extension (Cisco style)
+
 
 
 class SnmpError(Exception):
     """The switch could not be read over SNMP."""
+
+class SnmpPrivacyError(SnmpError):
+    """Authenticated, but nothing came back: the switch could not decrypt the request."""
 
 
 _engine: Any = None
@@ -73,7 +77,12 @@ def _auth(user: str, auth_key: str, priv_key: str, auth_proto: str, priv_proto: 
         "sha256": h.usmHMAC192SHA256AuthProtocol,
         "sha512": h.usmHMAC384SHA512AuthProtocol,
     }.get(auth_proto, h.usmHMACSHAAuthProtocol)
-    priv = {"aes": h.usmAesCfb128Protocol, "aes256": h.usmAesCfb256Protocol}.get(priv_proto, h.usmAesCfb128Protocol)
+    priv = {
+        "aes": h.usmAesCfb128Protocol, "aes192": h.usmAesCfb192Protocol, "aes256": h.usmAesCfb256Protocol,
+        "aes192b": h.usmAesBlumenthalCfb192Protocol, "aes256b": h.usmAesBlumenthalCfb256Protocol,
+    }.get(priv_proto, h.usmAesCfb128Protocol)
+    if priv_key is None:  # authentication only, no privacy
+        return h.UsmUserData(user, authKey=auth_key, authProtocol=auth)
     return h.UsmUserData(user, authKey=auth_key, privKey=priv_key, authProtocol=auth, privProtocol=priv)
 
 
@@ -108,8 +117,8 @@ async def fetch_interfaces(
     )
     if err_ind:
         msg = str(err_ind)
-        if "timeout" in msg.lower():
-            raise SnmpError(
+        if any(w in msg.lower() for w in ("timeout", "cipher", "decrypt")):
+            raise SnmpPrivacyError(
                 f"{host}: no answer once authenticated. The user and authentication passphrase look right "
                 "(a wrong one is refused), so check the privacy passphrase and type (AES vs AES-256)"
             )
@@ -191,6 +200,34 @@ async def fetch_interfaces(
     if not rows:
         raise SnmpError(f"{host}: the switch answered but listed no interfaces")
     return rows
+
+
+async def _probe(hass, host: str, port: int, auth) -> str:
+    """One small GET; returns "" when it answered, else the error text."""
+    from pysnmp.hlapi.v3arch import asyncio as h
+
+    engine = await _get_engine(hass)
+    target = await h.UdpTransportTarget.create((host, int(port)), timeout=2.0, retries=0)
+    err_ind, err_stat, _, _ = await h.get_cmd(
+        engine, auth, target, h.ContextData(), h.ObjectType(h.ObjectIdentity("1.3.6.1.2.1.1.3.0")), lookupMib=False
+    )
+    return str(err_ind or (err_stat.prettyPrint() if err_stat else ""))
+
+
+async def find_privacy(hass, host: str, user: str, auth_key: str, priv_key: str, *, port: int = 161,
+                       auth_proto: str = "sha") -> tuple[str | None, str]:
+    """After a privacy mismatch: try every AES variant. Returns (the one that works or None, a note on what was
+    learnt). The authentication passphrase is checked on its own first: a request without privacy is refused
+    with "unsupported security level" only once the passphrase is right."""
+    note = await _probe(hass, host, port, _auth(user, auth_key, None, auth_proto, "aes"))
+    auth_ok = "unsupported" in note.lower() or note == ""
+    for proto in PRIV_PROTOCOLS:
+        if not await _probe(hass, host, port, _auth(user, auth_key, priv_key, auth_proto, proto)):
+            return proto, ""
+    if auth_ok:
+        return None, ("the user and authentication passphrase are right (checked without privacy), but no AES "
+                      "type works with this privacy passphrase, so the privacy passphrase is the likely problem")
+    return None, f"a request without privacy got: {note or 'no answer'}"
 
 
 async def fetch_many(hass, targets: dict[str, str], opts: dict) -> dict[str, list[dict] | Exception]:

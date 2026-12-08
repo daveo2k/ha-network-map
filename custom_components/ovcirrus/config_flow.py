@@ -769,6 +769,17 @@ class CirrusOptionsFlow(OptionsFlow):
                         "priv_proto": user_input.get(CONF_SNMP_PRIV_PROTO, "aes"),
                     }
                     results = await snmp_mod.fetch_many(self.hass, hosts, cfg)
+                    # A privacy mismatch: find the AES type the switch uses, and keep it if one works.
+                    for s, r in list(results.items()):
+                        if isinstance(r, snmp_mod.SnmpPrivacyError):
+                            found, note = await snmp_mod.find_privacy(
+                                self.hass, hosts[s], cfg["user"], auth_key, priv_key, port=cfg["port"], auth_proto=cfg["auth_proto"]
+                            )
+                            if found:
+                                cfg["priv_proto"] = user_input[CONF_SNMP_PRIV_PROTO] = found
+                                results = await snmp_mod.fetch_many(self.hass, hosts, cfg)
+                                break
+                            results[s] = snmp_mod.SnmpError(f"{hosts[s]}: {note}")
                     failures = [f"{names.get(s, s)}: {r}" for s, r in results.items() if isinstance(r, Exception)]
                     if failures:
                         errors["base"] = "snmp_failed"
