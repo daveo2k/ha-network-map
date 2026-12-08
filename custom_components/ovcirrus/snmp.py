@@ -21,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 COLUMNS: dict[str, str] = {
     "ifName": "1.3.6.1.2.1.31.1.1.1.1",
     "ifDescr": "1.3.6.1.2.1.2.2.1.2",
+    "ifAlias": "1.3.6.1.2.1.31.1.1.1.18",  # the port's alias (AOS: interfaces 1/1/x alias "...")
     "ifHighSpeed": "1.3.6.1.2.1.31.1.1.1.15",  # Mb/s
     "ifOperStatus": "1.3.6.1.2.1.2.2.1.8",
     "ifInOctets": "1.3.6.1.2.1.31.1.1.1.6",  # ifHCInOctets
@@ -184,7 +185,10 @@ async def fetch_interfaces(
         if not name:
             continue
         row: dict[str, Any] = {"ifIndex": idx, "ifName": name, "_ts": taken_at, "_bits": 64, "source": "snmp"}
-        for n in names[2:]:
+        alias = values["ifAlias"].get(idx)
+        if alias is not None and str(alias).strip():
+            row["ifAlias"] = str(alias).strip()
+        for n in names[3:]:
             v = values[n].get(idx)
             if v is None:
                 continue

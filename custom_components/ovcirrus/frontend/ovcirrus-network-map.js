@@ -2133,8 +2133,9 @@ class OvCirrusNetworkMap extends HTMLElement {
     const sel = this._selected && this._index?.get(this._selected);
     const g = sel?.graphic;
     const linked = g?.type === "switch"
-      ? Object.entries(g.ports || {}).filter(([, p]) => p.label).sort((a, b) => a[0] - b[0])
+      ? Object.entries(g.ports || {}).filter(([n, p]) => p.label || g.stats?.[n]?.ifAlias).sort((a, b) => a[0] - b[0])
       : [];
+    const hasAlias = linked.some(([n]) => g.stats?.[n]?.ifAlias);
     const graphicBlock = !g && sel?.photo
       ? `<div class="pgraphic photo"><img class="photo" src="${esc(sel.photo)}" alt="${esc(sel.name)}"></div>`
       : g
@@ -2142,7 +2143,7 @@ class OvCirrusNetworkMap extends HTMLElement {
           g.type === "switch"
             ? `<div class="legend"><span><i class="led up"></i>up</span><span><i class="led down"></i>down</span><span><i class="led off"></i>disabled</span><span><i class="swatch linked"></i>has neighbour</span></div>${
                 linked.length
-                  ? `<table class="ports">${linked.map(([n, p]) => `<tr><td>1/1/${esc(n)}</td><td>${esc(p.label)}</td></tr>`).join("")}</table>`
+                  ? `<table class="ports">${hasAlias ? `<tr><th>Port</th><th>Alias</th><th>Neighbour</th></tr>` : ""}${linked.map(([n, p]) => `<tr><td>1/1/${esc(n)}</td>${hasAlias ? `<td>${esc(g.stats?.[n]?.ifAlias || "")}</td>` : ""}<td>${esc(p.label || "")}</td></tr>`).join("")}</table>`
                   : ""
               }`
             : ""
@@ -2569,7 +2570,7 @@ class OvCirrusNetworkMap extends HTMLElement {
     let h = null, src = "";
     if (rec && !rec.error && (rec.points || []).length >= 2) {
       h = recToHist(rec);
-      src = `Recorded by Home Assistant every Cirrus refresh (~5 min)${rng === "7d" || rng === "30d" ? ", hourly averages" : ""}.`;
+      src = `Recorded by Home Assistant at every counter update (SNMP: each poll; Cirrus: ~10 min)${rng === "7d" || rng === "30d" ? ", hourly averages" : ""}.`;
     } else if (wireless && mac && rec) {
       const hours = HIST_RANGES.find((r) => r[0] === rng)?.[2] || 168;
       const c = this._wsCached(`ch|${mac}|${hours}`, { type: "ovcirrus/client_history", entry_id: site.entry_id, mac, hours });
@@ -2611,11 +2612,11 @@ class OvCirrusNetworkMap extends HTMLElement {
           t("Quality", qBadge(w.q)),
           t("Link speed", esc(fmtMbps(w.down))),
           t("Traffic now", `↓ ${esc(w.nowDown === null ? "–" : fmtRate(w.nowDown))}`, `<small>↑ ${esc(w.nowUp === null ? "–" : fmtRate(w.nowUp))}</small>`),
-          t("Counters updated", num(st.age) === null ? "–" : `${esc(fmtDuration(st.age))} ago`, st.interval ? `<small>every ~${esc(Math.round(st.interval / 60))} min</small>` : ""),
+          t("Counters updated", num(st.age) === null ? "–" : `${esc(fmtDuration(st.age))} ago`, st.interval ? `<small>every ~${esc(st.interval < 120 ? `${Math.round(st.interval)} s` : `${Math.round(st.interval / 60)} min`)} · ${st.source === "snmp" ? "SNMP" : "Cirrus"}</small>` : ""),
           t("Errors", esc(String(w.errors)), `<small>${esc(w.discards)} discards${w.newErrors ? ` · ${esc(w.newErrors)} new` : ""}</small>`),
           t("Port", esc(st.port || "–"), `<small>${esc([st.switch, num(st.ifMtu) && `MTU ${st.ifMtu}`].filter(Boolean).join(" · "))}</small>`),
         ].join("")}</div>
-        <div class="muted hempty">Traffic now is the average over the switch's last counter refresh in Cirrus${st.interval ? ` (${esc(Math.round(st.interval / 60))} min)` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div>${this._insightLine(site, st.key)}${this._linkGraph(st.key, site, false)}</div>`;
+        <div class="muted hempty">Traffic now is the average over ${st.source === "snmp" ? "the last SNMP read of the switch" : "the switch's last counter refresh in Cirrus"}${st.interval ? ` (${esc(st.interval < 120 ? `${Math.round(st.interval)} s` : `${Math.round(st.interval / 60)} min`)})` : ""}${num(st.age) !== null ? `, ${esc(fmtDuration(st.age))} ago` : ""}. ↓ is out of the switch port.</div>${this._insightLine(site, st.key)}${this._linkGraph(st.key, site, false)}</div>`;
     }
     const s = w.s;
     const tile = (label, value, extra = "") => `<div class="ctile"><span>${esc(label)}</span><b>${value}</b>${extra}</div>`;
@@ -5245,6 +5246,7 @@ const STYLE = `
   .legend i.led.off { background:var(--warning-color,#ffa600); }
   .legend i.swatch.linked { width:10px; height:8px; border:1.5px solid var(--primary-color); background:#12161a; }
   table.ports { margin-bottom:10px; }
+  table.ports th { text-align:left; font-weight:600; font-size:.85em; opacity:.7; }
   table.ports td:first-child { font-family:var(--ovc-font-data, ui-monospace, monospace); }
   .ring.hasphoto { background:#fff; }
   .ring img.cphoto { width:70%; height:70%; object-fit:contain; display:block; }

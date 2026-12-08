@@ -627,7 +627,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             name = r.get("ifName")
             if serial not in known or not name:
                 continue
-            cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", *counters, *PKT_COUNTERS)}
+            cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifAlias", "ifSpeed", "ifMtu", "ifOperStatus", *counters, *PKT_COUNTERS)}
             cur["key"] = f"port:{serial}:{name}"
             cur["source"] = r.get("source") or "cirrus"
             cur["_bits"] = r.get("_bits") or 32
