@@ -426,6 +426,8 @@ const LINK_GRAPHS_KEY = "ovcirrus-link-graphs";
 // clients, each column stacked top to bottom). Remembered per browser; the card's `layout` option is the default.
 const MAP_SORT_KEY = "ovcirrus-map-sort";
 const INFRA_NODE_KINDS = new Set(["gateway", "switch", "ap"]);
+// Network gear for sorting: switches/APs/gateways Cirrus knows, plus anything you typed as a switch or network device.
+const isInfraNode = (c) => INFRA_NODE_KINDS.has(c.kind) || c.dev_type === "switch" || c.dev_type === "network";
 // The switch port a device hangs off ("1/1/31", "via 1/1/9", "port 1/1/25"), as a number for sorting; no port sorts last.
 const portKey = (c) => {
   const m = String(c.link?.label || c.port_stats?.port || c.stats?.port || "").match(/(\d+)\/(\d+)\/(\d+)/);
@@ -1435,8 +1437,8 @@ class OvCirrusNetworkMap extends HTMLElement {
     const cmp = this._mapSort === "port"
       ? (a, b) => portKey(a.c) - portKey(b.c) || name(a.c).localeCompare(name(b.c))
       : (a, b) => name(a.c).localeCompare(name(b.c)) || portKey(a.c) - portKey(b.c);
-    const infra = kids.filter(({ c }) => INFRA_NODE_KINDS.has(c.kind)).sort(cmp);
-    const rest = kids.filter(({ c }) => !INFRA_NODE_KINDS.has(c.kind)).sort(cmp);
+    const infra = kids.filter(({ c }) => isInfraNode(c)).sort(cmp);
+    const rest = kids.filter(({ c }) => !isInfraNode(c)).sort(cmp);
     if (infra.length && rest.length) rest[0] = { ...rest[0], sectionBreak: true };
     return [...infra, ...rest];
   }
