@@ -5,11 +5,15 @@ from __future__ import annotations
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_APP_ID, CONF_APP_SECRET, CONF_UNIFI_PASSWORD, CONF_UNIFI_USERNAME
+from .const import (
+    CONF_APP_ID, CONF_APP_SECRET, CONF_SNMP_AUTH_KEY, CONF_SNMP_PRIV_KEY, CONF_SNMP_USERNAME, CONF_UNIFI_PASSWORD,
+    CONF_UNIFI_USERNAME,
+)
 from .topology import WIFI_STAT_KEYS
 
 TO_REDACT = {
-    CONF_APP_ID, CONF_APP_SECRET, CONF_UNIFI_PASSWORD, CONF_UNIFI_USERNAME, "wan_ip", "auth8021xName", "portalUsername", "devicePrivateKey",
+    CONF_APP_ID, CONF_APP_SECRET, CONF_UNIFI_PASSWORD, CONF_UNIFI_USERNAME, CONF_SNMP_AUTH_KEY, CONF_SNMP_PRIV_KEY,
+    CONF_SNMP_USERNAME, "wan_ip", "auth8021xName", "portalUsername", "devicePrivateKey",
     "manageRapVpnServerPrivateKey", "bridgeApWebPassword", "bridgeSshPassword", "meshPassphrase",
 }
 

@@ -25,6 +25,7 @@ from .api import CirrusApiError, CirrusAuthError, CirrusClient, CirrusError, Cir
 from .assets import AssetCache
 from .history import RateHistory
 from .statsdb import LinkStatsDB
+from . import snmp
 from .insights import DEFAULT_RULES, DEFAULT_SUSTAINED_MBPS, DISMISS_SECONDS, InsightEngine
 from .const import (
     EVENT_INSIGHT,
@@ -46,6 +47,13 @@ from .const import (
     CONF_ORG_ID,
     CONF_SCAN_INTERVAL,
     CONF_SITE_IDS,
+    CONF_SNMP_AUTH_KEY,
+    CONF_SNMP_AUTH_PROTO,
+    CONF_SNMP_ENABLED,
+    CONF_SNMP_PORT,
+    CONF_SNMP_PRIV_KEY,
+    CONF_SNMP_PRIV_PROTO,
+    CONF_SNMP_USERNAME,
     CONF_SSH_ARP,
     CONF_SSH_ENABLED,
     CONF_SSH_HOSTS,
@@ -186,6 +194,11 @@ class CirrusData:
     maps: dict[str, dict] = field(default_factory=dict)  # site_id -> card tree
 
 
+# Packet counters only SNMP supplies (Cirrus has no outbound unicast/multicast), and the per-second rates kept for them.
+PKT_COUNTERS = ("ifInUcastPkts", "ifInMulticastPkts", "ifInBroadcastPkts", "ifOutUcastPkts", "ifOutMulticastPkts", "ifOutBroadcastPkts")
+PKT_RATES = ("rx_ucast_pps", "rx_mcast_pps", "rx_bcast_pps", "tx_ucast_pps", "tx_mcast_pps", "tx_bcast_pps")
+
+
 def _cirrus_ts(v) -> float | None:
     """A Cirrus ISO time ("2026-12-08T09:32:31.105Z") as epoch seconds, or None."""
     if not isinstance(v, str) or not v:
@@ -274,6 +287,7 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         self.insights: list[dict] = []
         self._insights_at = 0.0
         self._ssh_at = 0.0
+        self.snmp_errors: dict[str, str] = {}
         self._unifi_cfg_at = 0.0
         self._sessions_ok = False  # at least one successful read, so a failure can fall back to it
         self._alerts_ok = False
@@ -591,12 +605,20 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
         allowed for once per interval; a larger drop (switch reboot) gives no rate."""
         if not switches:
             return
-        try:
-            rows = await self.client.get_interfaces(self.org_id, switches)
-        except CirrusError as err:  # optional extra: never a reason to fail the refresh
-            _LOGGER.debug("Interface list failed: %s", err)
-            data.port_stats, data.port_stats_at = prev.port_stats, prev.port_stats_at
-            return
+        rows = await self._snmp_rows(data, switches)
+        by_snmp = {r["vcSerialNumber"] for r in rows}
+        rest = [s for s in switches if s not in by_snmp]
+        if rest:
+            try:
+                rows += await self.client.get_interfaces(self.org_id, rest)
+            except CirrusError as err:  # optional extra: never a reason to fail the refresh
+                _LOGGER.debug("Interface list failed: %s", err)
+                if not rows:
+                    data.port_stats, data.port_stats_at = prev.port_stats, prev.port_stats_at
+                    return
+                for s in rest:
+                    if s in prev.port_stats:
+                        data.port_stats[s] = prev.port_stats[s]
         now = time.monotonic()
         known = set(switches)
         counters = ("ifInOctets", "ifOutOctets", "ifInErrors", "ifOutErrors", "ifInDiscards", "ifOutDiscards")
@@ -605,10 +627,14 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
             name = r.get("ifName")
             if serial not in known or not name:
                 continue
-            cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", *counters)}
+            cur = {k: r.get(k) for k in ("ifName", "ifIndex", "ifSpeed", "ifMtu", "ifOperStatus", *counters, *PKT_COUNTERS)}
             cur["key"] = f"port:{serial}:{name}"
-            cur["_ts"] = _cirrus_ts(r.get("updatedAt"))
+            cur["source"] = r.get("source") or "cirrus"
+            cur["_bits"] = r.get("_bits") or 32
+            cur["_ts"] = r["_ts"] if r.get("_ts") is not None else _cirrus_ts(r.get("updatedAt"))
             old = (prev.port_stats.get(serial) or {}).get(name) or {}
+            if old and (old.get("source") or "cirrus") != cur["source"]:
+                old = {}  # the counters came from the other source last time: start the rate afresh
             moved = any(cur.get(k) != old.get(k) for k in counters)
             if not old or not moved:
                 # Nothing new from Cirrus: keep what we worked out last time.
@@ -618,6 +644,9 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                 cur["_at"] = old.get("_at", now)
                 if old.get("_ts") is not None:
                     cur["_ts"] = old["_ts"]
+                for k in PKT_RATES:
+                    if k in old:
+                        cur[k] = old[k]
             else:
                 dt = now - old.get("_at", prev.port_stats_at or now)
                 # Prefer the time Cirrus took the two readings over when HA happened to see them change: HA's
@@ -627,14 +656,14 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
 
                 def delta(k: str, wrap: bool = False) -> float | None:
                     try:
-                        d = float(cur[k]) - float(old[k])
+                        d = int(cur[k]) - int(old[k])  # int: a float loses bytes near 2**64
                     except (KeyError, TypeError, ValueError):
                         return None
                     if d < 0 and wrap:
                         # The octet counters are 32-bit: a fall is a wrap (at 5 MB/s they wrap every ~14 minutes,
                         # so the old value need not be near the top). More than the line rate could carry means
                         # the counters were reset instead.
-                        d += 2**32
+                        d += 2 ** cur["_bits"]
                         line = float(cur.get("ifSpeed") or 0) / 8 * max(dt, 1) * 1.1
                         if line and d > line:
                             return None
@@ -647,11 +676,54 @@ class CirrusCoordinator(DataUpdateCoordinator[CirrusData]):
                     errs = [delta(k) for k in counters[2:]]
                     cur["new_errors"] = int(sum(e for e in errs if e is not None)) if any(e is not None for e in errs) else None
                     cur["interval"] = round(dt)
+                    for k, out in zip(PKT_COUNTERS, PKT_RATES):
+                        d = delta(k, wrap=True) if cur.get(k) is not None else None
+                        if d is not None:
+                            cur[out] = round(d / dt, 1)
                     cur["_fresh"] = cur.get("rx") is not None or cur.get("tx") is not None
                 cur["_at"] = now
             cur["age"] = round(now - cur["_at"])
             data.port_stats.setdefault(serial, {})[name] = cur
         data.port_stats_at = now
+
+    def _switch_hosts(self, data: CirrusData) -> dict[str, str]:
+        """{serial: address} for direct reads: the SSH addresses from the options, else the address Cirrus knows."""
+        overrides = parse_ssh_hosts(self.config_entry.options.get(CONF_SSH_HOSTS))
+        out = {}
+        for serial, dev in data.devices.items():
+            if dev.get("deviceFamily") != "AOS":
+                continue
+            host = overrides[serial] if serial in overrides else overrides.get("*") or dev.get("ipAddress")
+            if host:
+                out[serial] = host
+        return out
+
+    async def _snmp_rows(self, data: CirrusData, switches: list[str]) -> list[dict]:
+        """Port counters read from the switches themselves over SNMPv3, when that is set up. A switch that does
+        not answer falls back to Cirrus for this poll (its error is kept for diagnostics)."""
+        opts = self.config_entry.options
+        if not opts.get(CONF_SNMP_ENABLED):
+            self.snmp_errors = {}
+            return []
+        hosts = {s: h for s, h in self._switch_hosts(data).items() if s in switches}
+        cfg = {
+            "user": opts.get(CONF_SNMP_USERNAME, ""), "auth_key": self.config_entry.data.get(CONF_SNMP_AUTH_KEY, ""),
+            "priv_key": self.config_entry.data.get(CONF_SNMP_PRIV_KEY, ""), "port": int(opts.get(CONF_SNMP_PORT, 161)),
+            "auth_proto": opts.get(CONF_SNMP_AUTH_PROTO, "sha"), "priv_proto": opts.get(CONF_SNMP_PRIV_PROTO, "aes"),
+        }
+        rows: list[dict] = []
+        errors: dict[str, str] = {}
+        for serial, res in (await snmp.fetch_many(self.hass, hosts, cfg)).items():
+            if isinstance(res, Exception):
+                errors[serial] = str(res)
+                if serial not in self.snmp_errors:
+                    _LOGGER.warning("SNMP read of %s failed, using Cirrus for its ports: %s", serial, res)
+                continue
+            for r in res:
+                r["vcSerialNumber"] = serial
+            rows.extend(res)
+        self.snmp_errors = errors
+        return rows
 
     async def _update_topology(self, data: CirrusData, prev: CirrusData) -> None:
         switches = [s for s, d in data.devices.items() if d.get("deviceFamily") == "AOS"]

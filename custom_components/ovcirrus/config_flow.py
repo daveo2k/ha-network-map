@@ -29,6 +29,14 @@ from homeassistant.helpers.selector import (
 from .api import CirrusApiError, CirrusAuthError, CirrusClient
 from .insights import DEFAULT_RULES, DEFAULT_SUSTAINED_MBPS, RULES as INSIGHT_RULES
 from .const import (
+    CONF_SNMP_AUTH_KEY,
+    CONF_SNMP_AUTH_PROTO,
+    CONF_SNMP_ENABLED,
+    CONF_SNMP_PORT,
+    CONF_SNMP_PRIV_KEY,
+    CONF_SNMP_PRIV_PROTO,
+    CONF_SNMP_USERNAME,
+    DEFAULT_SNMP_PORT,
     CONF_INSIGHT_RULES,
     CONF_INSIGHT_SUSTAINED,
     CONF_STATS_HISTORY,
@@ -95,6 +103,7 @@ from .mac_table import norm_mac
 from .unifi import UnifiAuthError, UnifiClient, UnifiError
 from .mac_table import SshError, fetch_switch_tables
 from .topology import client_name
+from . import snmp as snmp_mod
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -503,7 +512,7 @@ class CirrusOptionsFlow(OptionsFlow):
     """Options: polling, tracked clients and switch SSH."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return self.async_show_menu(step_id="init", menu_options=["general", "clients", "manual", "ssh", "dns", "unifi", "bandwidth"])
+        return self.async_show_menu(step_id="init", menu_options=["general", "clients", "manual", "ssh", "snmp", "dns", "unifi", "bandwidth"])
 
     def _save(self, updates: dict[str, Any]) -> ConfigFlowResult:
         options = {**self.config_entry.options, **updates}
@@ -734,6 +743,68 @@ class CirrusOptionsFlow(OptionsFlow):
             ),
             errors=errors,
             description_placeholders={"gateway": gateway or "your gateway"},
+        )
+
+    # ---- Switch port counters over SNMPv3 ----------------------------------------------
+    async def async_step_snmp(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        placeholders = {"snmp_error": "", "hosts": ""}
+        opts, stored = self.config_entry.options, self.config_entry.data
+        coordinator = self.config_entry.runtime_data
+        hosts = coordinator._switch_hosts(coordinator.data) if coordinator.data else {}
+        names = {s: (d.get("name") or s) for s, d in (coordinator.data.devices.items() if coordinator.data else [])}
+        placeholders["hosts"] = "\n".join(f"- {names.get(s, s)} ({s}): {h}" for s, h in hosts.items()) or "No OmniSwitch found."
+        if user_input is not None:
+            # A blank passphrase keeps the saved one, so the form never has to show it.
+            auth_key = user_input.pop(CONF_SNMP_AUTH_KEY, "") or stored.get(CONF_SNMP_AUTH_KEY, "")
+            priv_key = user_input.pop(CONF_SNMP_PRIV_KEY, "") or stored.get(CONF_SNMP_PRIV_KEY, "")
+            user_input[CONF_SNMP_PORT] = int(user_input.get(CONF_SNMP_PORT, DEFAULT_SNMP_PORT))
+            if user_input.get(CONF_SNMP_ENABLED):
+                if not hosts:
+                    errors["base"] = "snmp_no_switch"
+                else:
+                    cfg = {
+                        "user": user_input.get(CONF_SNMP_USERNAME, ""), "auth_key": auth_key, "priv_key": priv_key,
+                        "port": user_input[CONF_SNMP_PORT], "auth_proto": user_input.get(CONF_SNMP_AUTH_PROTO, "sha"),
+                        "priv_proto": user_input.get(CONF_SNMP_PRIV_PROTO, "aes"),
+                    }
+                    results = await snmp_mod.fetch_many(self.hass, hosts, cfg)
+                    failures = [f"{names.get(s, s)}: {r}" for s, r in results.items() if isinstance(r, Exception)]
+                    if failures:
+                        errors["base"] = "snmp_failed"
+                        placeholders["snmp_error"] = "; ".join(failures)
+            if not errors:
+                if (auth_key, priv_key) != (stored.get(CONF_SNMP_AUTH_KEY), stored.get(CONF_SNMP_PRIV_KEY)):
+                    # Secrets belong in the entry data: options are shown by tools and diagnostics.
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, data={**stored, CONF_SNMP_AUTH_KEY: auth_key, CONF_SNMP_PRIV_KEY: priv_key}
+                    )
+                return self._save(user_input)
+        defaults = {**opts, **(user_input or {})}
+        have = bool(stored.get(CONF_SNMP_AUTH_KEY))
+        placeholders["saved"] = "Passphrases are saved; leave them blank to keep them." if have else "No passphrases saved yet."
+        pw = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+        return self.async_show_form(
+            step_id="snmp",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_SNMP_ENABLED, default=defaults.get(CONF_SNMP_ENABLED, False)): BooleanSelector(),
+                    vol.Optional(CONF_SNMP_USERNAME, default=defaults.get(CONF_SNMP_USERNAME, "")): TextSelector(),
+                    vol.Optional(CONF_SNMP_AUTH_KEY, default=""): pw,
+                    vol.Optional(CONF_SNMP_PRIV_KEY, default=""): pw,
+                    vol.Optional(CONF_SNMP_AUTH_PROTO, default=defaults.get(CONF_SNMP_AUTH_PROTO, "sha")): SelectSelector(
+                        SelectSelectorConfig(options=list(snmp_mod.AUTH_PROTOCOLS), mode=SelectSelectorMode.DROPDOWN)
+                    ),
+                    vol.Optional(CONF_SNMP_PRIV_PROTO, default=defaults.get(CONF_SNMP_PRIV_PROTO, "aes")): SelectSelector(
+                        SelectSelectorConfig(options=list(snmp_mod.PRIV_PROTOCOLS), mode=SelectSelectorMode.DROPDOWN)
+                    ),
+                    vol.Optional(CONF_SNMP_PORT, default=defaults.get(CONF_SNMP_PORT, DEFAULT_SNMP_PORT)): NumberSelector(
+                        NumberSelectorConfig(min=1, max=65535, mode=NumberSelectorMode.BOX)
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_bandwidth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:

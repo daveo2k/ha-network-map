@@ -21,6 +21,8 @@ from .const import (
     CONF_ORG_ID,
     CONF_ORG_NAME,
     CONF_SITE_IDS,
+    CONF_SNMP_AUTH_KEY,
+    CONF_SNMP_PRIV_KEY,
     CONF_UNIFI_PASSWORD,
     PHOTOS_DIR,
     USER_IMAGES_DIR,
@@ -29,7 +31,7 @@ from .const import (
 
 FORMAT = "ovcirrus-backup"
 FORMAT_VERSION = 1
-SECRET_DATA = {CONF_APP_ID, CONF_APP_SECRET}
+SECRET_DATA = {CONF_APP_ID, CONF_APP_SECRET, CONF_SNMP_AUTH_KEY, CONF_SNMP_PRIV_KEY}
 SECRET_OPTIONS = {CONF_UNIFI_PASSWORD}
 STORE_KEYS = ("known", "overrides", "services", "positions", "manual", "port_labels", "view", "photos", "baseline_done")
 IMAGE_EXT = {".png", ".webp", ".jpg", ".jpeg", ".svg"}

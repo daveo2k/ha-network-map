@@ -73,6 +73,7 @@
           "general": "General (polling, sidebar)",
           "clients": "Tracked clients (presence)",
           "ssh": "Switch MAC tables (SSH)",
+          "snmp": "Switch port traffic (SNMPv3)",
           "dns": "Reverse DNS names",
           "manual": "Servers & manual devices",
           "unifi": "UniFi gateway (speed test, WAN, client names)",
@@ -181,6 +182,19 @@
           "rate_long_days": "Keep 1-minute averages for",
           "rate_persist": "Keep the history when Home Assistant restarts"
         }
+      },
+      "snmp": {
+        "title": "Switch port traffic (SNMPv3)",
+        "description": "Read port traffic straight from your OmniSwitches over SNMPv3 (authentication and privacy) instead of from Cirrus: 64-bit counters every poll, plus unicast, multicast and broadcast packet counts. A switch that does not answer falls back to Cirrus.\n\nSwitches are read at their SSH addresses, or the address Cirrus knows:\n{hosts}\n\n{saved}",
+        "data": {
+          "snmp_enabled": "Read port traffic over SNMPv3",
+          "snmp_username": "SNMPv3 user",
+          "snmp_auth_key": "Authentication passphrase",
+          "snmp_priv_key": "Privacy passphrase",
+          "snmp_auth_protocol": "Authentication (sha = AOS sha+aes)",
+          "snmp_priv_protocol": "Privacy",
+          "snmp_port": "SNMP port"
+        }
       }
     },
     "error": {
@@ -193,7 +207,9 @@
       "ip_or_mac": "Enter an IP address, a MAC address, or both.",
       "discover_needs_ip": "Service discovery needs an IP address.",
       "unifi_auth": "The UniFi gateway rejected the username or password.",
-      "unifi_connect": "Could not reach the UniFi gateway at that address."
+      "unifi_connect": "Could not reach the UniFi gateway at that address.",
+      "snmp_failed": "SNMP failed. {snmp_error}. Check the user, passphrases, protocols and that the switch allows SNMP from Home Assistant.",
+      "snmp_no_switch": "No OmniSwitch address is known. Set the switch addresses on the SSH page first."
     },
     "abort": {
       "no_manual_devices": "There are no manually added devices."

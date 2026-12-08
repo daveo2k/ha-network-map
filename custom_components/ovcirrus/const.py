@@ -31,6 +31,14 @@ CONF_SSH_PORT = "ssh_port"
 CONF_SSH_HOSTS = "ssh_hosts"
 CONF_SSH_INTERVAL = "ssh_interval"
 CONF_SSH_ARP = "ssh_arp"
+CONF_SNMP_ENABLED = "snmp_enabled"
+CONF_SNMP_USERNAME = "snmp_username"
+CONF_SNMP_AUTH_KEY = "snmp_auth_key"
+CONF_SNMP_PRIV_KEY = "snmp_priv_key"
+CONF_SNMP_AUTH_PROTO = "snmp_auth_protocol"
+CONF_SNMP_PRIV_PROTO = "snmp_priv_protocol"
+CONF_SNMP_PORT = "snmp_port"
+DEFAULT_SNMP_PORT = 161
 
 CONF_DNS_MODE = "dns_mode"  # off | system | server
 CONF_DNS_SERVERS = "dns_servers"
